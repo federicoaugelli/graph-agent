@@ -41,6 +41,12 @@ async def test_disabled_when_limit_is_zero() -> None:
     assert backend.calls == []
 
 
+async def test_empty_summary_preserves_history() -> None:
+    backend = ScriptedLLMBackend([[StreamChunk(delta_text="  ", finish_reason="stop")]])
+
+    assert await compact(backend, humans("a", "b", "c"), token_limit=1, keep=1) is None
+
+
 async def test_compaction_summarizes_oldest_messages() -> None:
     backend = ScriptedLLMBackend([[StreamChunk(delta_text="riassunto", finish_reason="stop")]])
 

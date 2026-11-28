@@ -228,12 +228,7 @@ class AgentService:
 
     async def set_approval_mode(self, session_id: str, mode: ApprovalMode) -> None:
         """Persist the approval mode for a session (survives restarts)."""
-        if self._graph is None:
-            await self.setup()
-        graph = self._graph
-        if graph is None:
-            raise RuntimeError("service not initialized")
-
+        graph = await self._require_graph()
         config: RunnableConfig = {"configurable": {"thread_id": session_id}}
         await graph.aupdate_state(config, {"approval_mode": mode}, as_node="__start__")
 
@@ -313,13 +308,7 @@ class AgentService:
         Used by transports (Phase 3) to expose/validate approvals without
         re-running the graph.
         """
-        graph = self._graph
-        if graph is None:
-            await self.setup()
-            graph = self._graph
-            if graph is None:
-                raise RuntimeError("service not initialized")
-
+        graph = await self._require_graph()
         config: RunnableConfig = {"configurable": {"thread_id": session_id}}
         snapshot = await graph.aget_state(config)
 

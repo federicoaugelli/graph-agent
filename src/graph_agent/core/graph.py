@@ -18,7 +18,7 @@ from langgraph.types import Command, interrupt
 from graph_agent.config import AppConfig
 from graph_agent.core.compaction import compact
 from graph_agent.core.messages import INTERRUPTED_TOOL_RESULT, repair_tool_call_pairs
-from graph_agent.core.metrics import RunMetrics, current_metrics
+from graph_agent.core.metrics import current_metrics, measure_llm_call
 from graph_agent.core.state import AgentState, resolve_approval_mode
 from graph_agent.events import ErrorEvent, FileEvent, TokenEvent, ToolCallEvent, ToolResultEvent
 from graph_agent.models.llm import LLMBackend
@@ -50,7 +50,11 @@ def build_agent_graph(
     policies = ToolPolicyRegistry()
     search = config.tools.web_search
     if search.dedupe_similarity > 0:
-        policies.register(SearchDedupPolicy(search.dedupe_similarity))
+        policies.register(
+            SearchDedupPolicy(
+                search.dedupe_similarity, max_queries_per_call=search.max_queries_per_call
+            )
+        )
     if search.max_calls_per_run > 0:
         policies.register(SearchBudgetPolicy(search.max_calls_per_run))
 
@@ -66,11 +70,10 @@ def build_agent_graph(
         return {"messages": replacement}
 
     async def agent_node(state: AgentState) -> dict[str, object]:
-        started = time.perf_counter()
-        metrics = current_metrics()
         writer = get_stream_writer()
         text_parts: list[str] = []
         tool_calls: list[Any] = []
+        finish_reason: str | None = None
 
         messages = repair_tool_call_pairs(list(state["messages"]))
 
@@ -79,35 +82,35 @@ def build_agent_graph(
             messages = [SystemMessage(content=system_prompt), *messages]
 
         try:
-            async for chunk in backend.astream(
-                messages,
-                tools=registry.to_openai_schema(),
-            ):
-                if chunk.delta_text:
-                    text_parts.append(chunk.delta_text)
-                    writer({"event": TokenEvent(delta=chunk.delta_text)})
+            tools = registry.to_openai_schema()
+            with measure_llm_call() as metrics:
+                async for chunk in backend.astream(messages, tools=tools):
+                    if chunk.delta_text:
+                        text_parts.append(chunk.delta_text)
+                        writer({"event": TokenEvent(delta=chunk.delta_text)})
 
-                if chunk.tool_calls:
-                    tool_calls = list(chunk.tool_calls)
+                    if chunk.tool_calls:
+                        tool_calls = list(chunk.tool_calls)
+                    if chunk.finish_reason:
+                        finish_reason = chunk.finish_reason
 
-                if metrics is not None:
-                    if chunk.prompt_tokens is not None:
-                        metrics.prompt_tokens += chunk.prompt_tokens
-                    if chunk.completion_tokens is not None:
-                        metrics.completion_tokens += chunk.completion_tokens
+                    if metrics is not None:
+                        metrics.record_usage(chunk)
 
+            text = "".join(text_parts)
+            if not tool_calls and not text.strip():
+                raise ValueError(
+                    f"Model returned no text or tool calls (finish_reason={finish_reason!r})."
+                )
         except Exception as exc:
-            _record_llm(metrics, started)
             writer({"event": ErrorEvent(message=str(exc), code="llm_error")})
             return {
                 "messages": [AIMessage(content=f"LLM error: {exc}")],
                 "iterations": state["iterations"] + 1,
             }
 
-        _record_llm(metrics, started)
-
         ai_message = AIMessage(
-            content="".join(text_parts),
+            content=text,
             tool_calls=[
                 {
                     "id": tool_call.id,
@@ -309,12 +312,6 @@ def build_agent_graph(
     builder.add_edge("limit", END)
 
     return builder.compile(checkpointer=checkpointer)
-
-
-def _record_llm(metrics: RunMetrics | None, started: float) -> None:
-    if metrics is not None:
-        metrics.llm_calls += 1
-        metrics.llm_ms += (time.perf_counter() - started) * 1000.0
 
 
 def _tool_message_content(result: Any, max_chars: int) -> str:

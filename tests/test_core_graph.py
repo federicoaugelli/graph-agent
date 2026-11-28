@@ -92,6 +92,18 @@ async def test_graph_emits_text_event(app_config: AppConfig) -> None:
     assert events[0].delta == "hello"
 
 
+async def test_graph_reports_empty_model_reply(app_config: AppConfig) -> None:
+    backend = ScriptedLLMBackend([[StreamChunk(finish_reason="length"), StreamChunk()]])
+    graph = build_agent_graph(backend, ToolRegistry(), app_config)
+
+    events = await collect_custom_events(graph, make_state("hi"))
+
+    assert len(events) == 1
+    assert isinstance(events[0], ErrorEvent)
+    assert events[0].code == "llm_error"
+    assert "length" in events[0].message
+
+
 async def test_graph_runs_tool_loop(app_config: AppConfig) -> None:
     registry = ToolRegistry()
     registry.register(EchoTool())
