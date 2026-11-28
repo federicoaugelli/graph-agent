@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 from langchain_core.messages import AIMessageChunk, BaseMessage, HumanMessage
+from langchain_core.messages import ai as ai_messages
 
 from graph_agent.config import ModelConfig
-from graph_agent.models.llm import OpenAICompatBackend
+from graph_agent.models.llm import OpenAICompatBackend, ToolCallRequest
 
 
 class FakeChatModel:
@@ -89,6 +91,40 @@ async def test_astream_tool_call_assembled() -> None:
     assert chunks[-1].finish_reason == "tool_calls"
 
 
+async def test_astream_delivers_text_before_assembling_fragmented_arguments() -> None:
+    backend, model = fake_backend([text_chunk("Reading.")])
+    stream = backend.astream([])
+    assert (await anext(stream)).delta_text == "Reading."
+
+    arguments = '{"path":"notes.txt"}'
+    model.chunks.extend(
+        [
+            tool_chunk(0, id="call_1", name="filesystem", args=arguments[:9]),
+            tool_chunk(0, args=arguments[9:12]),
+            tool_chunk(0, args=arguments[12:], finish_reason="tool_calls"),
+            AIMessageChunk(
+                content="",
+                usage_metadata={
+                    "input_tokens": 8,
+                    "output_tokens": 5,
+                    "total_tokens": 13,
+                },
+            ),
+        ]
+    )
+    with patch.object(
+        ai_messages, "parse_partial_json", wraps=ai_messages.parse_partial_json
+    ) as parse:
+        remaining = [chunk async for chunk in stream]
+
+    assert len(remaining) == 1
+    result = remaining[0]
+    assert result.tool_calls == [ToolCallRequest("call_1", "filesystem", {"path": "notes.txt"})]
+    assert result.finish_reason == "tool_calls"
+    assert (result.prompt_tokens, result.completion_tokens) == (8, 5)
+    assert [call.args[0] for call in parse.call_args_list] == [arguments]
+
+
 async def test_astream_two_parallel_tool_calls() -> None:
     backend, _ = fake_backend(
         [
@@ -122,12 +158,17 @@ async def test_astream_binds_tools() -> None:
 
 
 async def test_acomplete_aggregates() -> None:
-    backend, _ = fake_backend([text_chunk("ab"), text_chunk("cd", "stop")])
+    usage = AIMessageChunk(
+        content="",
+        usage_metadata={"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+    )
+    backend, _ = fake_backend([text_chunk("ab"), text_chunk("cd", "stop"), usage])
 
     result = await backend.acomplete([HumanMessage(content="hi")])
 
     assert result.delta_text == "abcd"
     assert result.finish_reason == "stop"
+    assert (result.prompt_tokens, result.completion_tokens) == (3, 2)
 
 
 def test_default_model_reads_api_key_from_env(monkeypatch: pytest.MonkeyPatch) -> None:

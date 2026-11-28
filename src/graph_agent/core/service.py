@@ -476,8 +476,8 @@ def _metrics_event(metrics: RunMetrics, values: Any, *, total_ms: int) -> Metric
         llm_duration_ms=int(metrics.llm_ms),
         tool_duration_ms=int(metrics.tool_ms),
         total_duration_ms=total_ms,
-        prompt_tokens=metrics.prompt_tokens or None,
-        completion_tokens=metrics.completion_tokens or None,
+        prompt_tokens=metrics.prompt_tokens,
+        completion_tokens=metrics.completion_tokens,
     )
 
 

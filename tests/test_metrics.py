@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+import pytest
 from langchain_core.messages import BaseMessage
 
 from conftest import ScriptedLLMBackend
@@ -130,3 +132,43 @@ async def test_metrics_emitted_before_done(app_config: AppConfig) -> None:
     assert metrics_of(events).llm_calls == 1
 
     await service.shutdown()
+
+
+async def test_metrics_include_compaction_in_the_turn_that_requested_it(
+    app_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_config.agent.latency_metrics = True
+    app_config.agent.context_token_limit = 1
+    app_config.agent.compaction_keep_messages = 1
+    now = 100.0
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+
+    async def summarize(
+        messages: list[BaseMessage], tools: list[dict[str, Any]] | None = None
+    ) -> StreamChunk:
+        nonlocal now
+        now += 0.125
+        return StreamChunk(delta_text="summary", prompt_tokens=11, completion_tokens=3)
+
+    backend = ScriptedLLMBackend(
+        [
+            [StreamChunk(delta_text="first reply", completion_tokens=0)],
+            [StreamChunk(delta_text="second reply", prompt_tokens=7, completion_tokens=2)],
+        ]
+    )
+    monkeypatch.setattr(backend, "acomplete", summarize)
+    service = AgentService(app_config)
+    await service.setup(backend)
+    try:
+        first = metrics_of([event async for event in service.run("history", "first")])
+        second = metrics_of([event async for event in service.run("history", "second")])
+    finally:
+        await service.shutdown()
+
+    assert first.llm_calls == 1
+    assert first.prompt_tokens is None
+    assert first.completion_tokens == 0
+    assert second.iterations == 1
+    assert second.llm_calls == 2
+    assert second.llm_duration_ms == 125
+    assert (second.prompt_tokens, second.completion_tokens) == (18, 5)

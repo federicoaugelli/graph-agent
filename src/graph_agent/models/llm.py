@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 from langchain_core.messages import AIMessageChunk, BaseMessage
+from langchain_core.messages.ai import add_ai_message_chunks
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
@@ -72,11 +73,18 @@ class OpenAICompatBackend:
         tools: list[dict[str, Any]] | None = None,
     ) -> StreamChunk:
         merged = StreamChunk()
+        text_parts: list[str] = []
         async for chunk in self.astream(messages, tools=tools):
-            merged.delta_text += chunk.delta_text
+            if chunk.delta_text:
+                text_parts.append(chunk.delta_text)
             merged.tool_calls.extend(chunk.tool_calls)
             if chunk.finish_reason is not None:
                 merged.finish_reason = chunk.finish_reason
+            if chunk.prompt_tokens is not None:
+                merged.prompt_tokens = chunk.prompt_tokens
+            if chunk.completion_tokens is not None:
+                merged.completion_tokens = chunk.completion_tokens
+        merged.delta_text = "".join(text_parts)
         return merged
 
     async def astream(
@@ -87,15 +95,23 @@ class OpenAICompatBackend:
         runnable = self.model.bind_tools(tools) if tools else self.model
         stream = cast(AsyncIterator[AIMessageChunk], runnable.astream(messages))
 
-        assembled: AIMessageChunk | None = None
+        final_chunks: list[AIMessageChunk] = []
         async for chunk in stream:
-            assembled = chunk if assembled is None else assembled + chunk
-            if chunk.text:
-                yield StreamChunk(delta_text=chunk.text)
+            if (
+                chunk.tool_call_chunks
+                or chunk.usage_metadata is not None
+                or chunk.response_metadata.get("finish_reason") is not None
+            ):
+                final_chunks.append(chunk)
+            if text := chunk.text:
+                yield StreamChunk(delta_text=text)
 
-        if assembled is None:
+        if not final_chunks:
             return
 
+        assembled = final_chunks[0]
+        if len(final_chunks) > 1:
+            assembled = add_ai_message_chunks(assembled, *final_chunks[1:])
         finish_reason = assembled.response_metadata.get("finish_reason")
         tool_calls = assembled.tool_calls
         usage = assembled.usage_metadata
