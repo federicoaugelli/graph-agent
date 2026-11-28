@@ -7,6 +7,7 @@ import httpx
 
 from graph_agent.config import WebSearchToolConfig
 from graph_agent.tools.base import ToolContext, ToolSpec
+from graph_agent.tools.policy import arg_queries
 
 _USER_AGENT = "graph-agent/0.1 (+web_search)"
 _RETRYABLE_STATUS = {429, 503}
@@ -60,7 +61,10 @@ class WebSearchTool:
         if not self.config.api_base:
             raise ValueError("web_search: api_base not configured")
 
-        queries = self._queries(args)
+        queries = arg_queries(args)
+        if not queries:
+            raise ValueError("web_search: query must not be empty")
+        queries = queries[: self.config.max_queries_per_call]
         max_results = min(max(int(args.get("max_results", 5)), 1), 10)
         headers = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
         async with httpx.AsyncClient(
@@ -68,25 +72,9 @@ class WebSearchTool:
             timeout=self.config.timeout_seconds,
             headers=headers,
         ) as client:
-            if len(queries) == 1:
-                batches = [await self._search_searxng(client, queries[0], max_results)]
-            else:
-                batches = await self._search_batch(client, queries, max_results)
+            batches = await self._search_batch(client, queries, max_results)
 
-        return self._merge(batches, ctx, max_results * len(queries))
-
-    def _queries(self, args: dict[str, Any]) -> list[str]:
-        queries: list[str] = []
-        single = args.get("query")
-        if isinstance(single, str) and single.strip():
-            queries.append(single.strip())
-        batch = args.get("queries")
-        if isinstance(batch, list):
-            queries.extend(str(item).strip() for item in batch if str(item).strip())
-        unique = list(dict.fromkeys(queries))
-        if not unique:
-            raise ValueError("web_search: query must not be empty")
-        return unique[: self.config.max_queries_per_call]
+        return self._merge(batches, ctx)
 
     async def _search_batch(
         self, client: httpx.AsyncClient, queries: list[str], max_results: int
@@ -107,9 +95,9 @@ class WebSearchTool:
         return batches
 
     def _merge(
-        self, batches: list[list[dict[str, str]]], ctx: ToolContext, max_total: int
+        self, batches: list[list[dict[str, str]]], ctx: ToolContext
     ) -> list[dict[str, str]]:
-        seen = set(ctx.state.seen_urls) if ctx.state is not None else set()
+        seen = ctx.state.seen_urls if ctx.state is not None else set()
         merged: list[dict[str, str]] = []
         for batch in batches:
             for item in batch:
@@ -119,15 +107,7 @@ class WebSearchTool:
                 if url:
                     seen.add(url)
                 merged.append(item)
-                if max_total > 0 and len(merged) >= max_total:
-                    self._remember(ctx, seen)
-                    return merged
-        self._remember(ctx, seen)
         return merged
-
-    def _remember(self, ctx: ToolContext, seen: set[str]) -> None:
-        if ctx.state is not None:
-            ctx.state.seen_urls.update(seen)
 
     async def _search_searxng(
         self, client: httpx.AsyncClient, query: str, max_results: int

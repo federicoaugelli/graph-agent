@@ -19,18 +19,14 @@ def _tokens(text: str) -> set[str]:
 def query_similarity(a: str, b: str) -> float:
     """Similarity of two search queries, biased towards near-duplicate phrasing.
 
-    Uses the max of the Jaccard index and the overlap coefficient so that a query
-    that only adds qualifiers to an already-seen one ("x" vs "x 2026") still counts
-    as a duplicate. Queries with fewer than two words are never treated as similar.
+    Use the overlap coefficient so adding qualifiers to a multi-word query
+    still counts as a duplicate. A single word only matches itself.
     """
     left, right = _tokens(a), _tokens(b)
-    if len(left) < 2 or len(right) < 2:
-        return 0.0
-    intersection = len(left & right)
-    if not intersection:
-        return 0.0
-    union = len(left | right)
-    return max(intersection / union, intersection / min(len(left), len(right)))
+    shortest = min(len(left), len(right))
+    if shortest < 2:
+        return 1.0 if left and left == right else 0.0
+    return len(left & right) / shortest
 
 
 def arg_queries(args: dict[str, Any]) -> list[str]:
@@ -143,8 +139,9 @@ class SearchBudgetPolicy:
 class SearchDedupPolicy:
     """Drop ``web_search`` queries that repeat (approximately) one already issued."""
 
-    def __init__(self, similarity: float) -> None:
+    def __init__(self, similarity: float, *, max_queries_per_call: int | None = None) -> None:
         self.similarity = similarity
+        self.max_queries_per_call = max_queries_per_call
 
     def applies_to(self, name: str) -> bool:
         return name == "web_search"
@@ -155,24 +152,27 @@ class SearchDedupPolicy:
             return PolicyDecision(args=call.args)
 
         kept: list[str] = []
-        dropped: list[str] = []
         async with state.lock:
+            seen = state.search_queries.copy()
             for query in queries:
-                if self._is_duplicate(query, state.search_queries):
-                    dropped.append(query)
-                else:
+                if not self._is_duplicate(query, seen):
                     kept.append(query)
-                    state.search_queries.append(normalize_query(query))
+                    seen.append(query)
+                    if len(kept) == self.max_queries_per_call:
+                        break
             if not kept:
                 return PolicyDecision(
                     args=call.args,
                     result=(
                         "Already searched this turn for: "
-                        + "; ".join(dropped)
+                        + "; ".join(queries)
                         + ". Do not repeat it: reuse the results already in the "
                         "conversation, rephrase with new terms, or answer now."
                     ),
                 )
+            state.search_queries.extend(
+                normalize_query(query) for query in kept[: self.max_queries_per_call]
+            )
 
         return PolicyDecision(args=_with_kept_queries(call.args, kept))
 

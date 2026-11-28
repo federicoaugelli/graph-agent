@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import httpx
+import pytest
+
 from conftest import ScriptedLLMBackend
 from graph_agent.config import AppConfig
 from graph_agent.core.service import AgentService
@@ -15,6 +18,7 @@ from graph_agent.tools.policy import (
     SearchDedupPolicy,
     ToolCallInfo,
 )
+from graph_agent.tools.websearch import WebSearchTool
 
 
 def _search(query: str, call_id: str) -> StreamChunk:
@@ -199,6 +203,48 @@ async def test_search_dedup_short_circuits_repeated_query(app_config: AppConfig)
     )
 
     await service.shutdown()
+
+
+@pytest.mark.parametrize("limit", [2, 4])
+async def test_retry_of_capped_batch_searches_only_the_omitted_query(
+    app_config: AppConfig, limit: int
+) -> None:
+    search = app_config.tools.web_search
+    search.api_base = "https://search.test"
+    search.max_queries_per_call = limit
+    queries = ["bus routes", "train fares", "ferries", "tram stops", "metro"][: limit + 1]
+    batch = {"query": queries[0], "queries": ["bus routes today", *queries[1:]]}
+    backend = ScriptedLLMBackend(
+        [
+            [StreamChunk(tool_calls=[ToolCallRequest("batch", "web_search", batch)])],
+            [StreamChunk(tool_calls=[ToolCallRequest("retry", "web_search", batch)])],
+            [_search(queries[-1], "repeat")],
+            [StreamChunk(delta_text="done")],
+        ]
+    )
+    sent: list[str] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        query = request.url.params["q"]
+        sent.append(query)
+        return httpx.Response(200, json={"results": [{"title": query, "url": f"/{query}"}]})
+
+    service = AgentService(app_config)
+    await service.setup(backend)
+    try:
+        service.registry.register(WebSearchTool(search, httpx.MockTransport(provider)))
+        results = {
+            event.tool_call_id: event.result
+            async for event in service.run("batch", "search")
+            if isinstance(event, ToolResultEvent)
+        }
+    finally:
+        await service.shutdown()
+
+    assert sent == queries
+    assert [item["title"] for item in results["batch"]] == queries[:limit]
+    assert [item["title"] for item in results["retry"]] == [queries[-1]]
+    assert "Already searched" in results["repeat"]
 
 
 async def test_search_budget_resets_between_runs(app_config: AppConfig) -> None:
