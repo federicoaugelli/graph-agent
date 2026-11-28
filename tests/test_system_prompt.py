@@ -16,6 +16,25 @@ def _write_persona(app_config: AppConfig, content: str) -> Path:
     return path
 
 
+async def test_coding_instructions_reach_brain_with_persona_and_channel_override(
+    app_config: AppConfig,
+) -> None:
+    app_config.agent.persona_file = _write_persona(app_config, "Persona.")
+    app_config.agent.coding_instructions = "Run the relevant tests."
+    backend = fake_text_response("ok")
+    service = AgentService(app_config)
+    await service.setup(backend)
+    try:
+        for override in (None, "Channel instructions."):
+            _ = [event async for event in service.run("work", "hello", system_prompt=override)]
+            assert backend.calls[-1][0].content == (
+                f"{override or 'Persona.'}\n\nRun the relevant tests."
+            )
+        assert service.base_system_prompt == "Persona."
+    finally:
+        await service.shutdown()
+
+
 async def test_config_system_prompt_sent_as_first_message(app_config: AppConfig) -> None:
     app_config.agent.system_prompt = "You are Graph, a concise assistant."
     backend = fake_text_response("ok")

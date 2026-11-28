@@ -379,7 +379,10 @@ async def test_working_preview_is_silent_and_final_notifies(
     recorder = RecordingBot()
     bot.bot = recorder  # type: ignore[assignment]
 
-    await bot.handle_message(make_message("echeggia"))
+    try:
+        await bot.handle_message(make_message("echeggia"))
+    finally:
+        await service.shutdown()
 
     previews = [
         call
@@ -397,8 +400,6 @@ async def test_working_preview_is_silent_and_final_notifies(
     assert any(call["method"] == "delete" for call in recorder.calls), (
         "the silent preview must be deleted before the final message"
     )
-
-    await service.shutdown()
 
 
 async def test_tool_call_shows_a_working_status(

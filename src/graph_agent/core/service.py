@@ -163,6 +163,8 @@ class AgentService:
 
     def _compose_prompt(self, base: str | None) -> str | None:
         prompt = base
+        if coding := self.config.agent.coding_instructions:
+            prompt = f"{base}\n\n{coding}" if base else coding
         if self._skills is not None:
             prompt = self._skills.compose(prompt)
         if self._memory is not None:

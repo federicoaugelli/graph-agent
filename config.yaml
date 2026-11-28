@@ -16,6 +16,12 @@ models:
     max_tokens: 256
 
 agent:
+  coding_instructions: >-
+    When changing code, read the repository instructions and the relevant source and tests.
+    Reproduce the issue when possible. Reuse existing helpers and make the smallest fix.
+    For existing files, prefer filesystem edit_file with a unique old_text block.
+    Inspect the diff and run the relevant tests, lint and type checks for the changed code.
+    Report what passed or remains unverified.
   max_iterations: 50
   workspace: data/workspace
   checkpointer_db: data/checkpoints.sqlite

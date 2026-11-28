@@ -27,6 +27,7 @@ class AgentConfig(BaseModel):
     workspace: Path = Path("data/workspace")
     checkpointer_db: Path = Path("data/checkpoints.sqlite")
     system_prompt: str | None = None
+    coding_instructions: str | None = None
     persona_file: Path | None = None
     session_ttl_minutes: int | None = None
     context_token_limit: int = 200_000
