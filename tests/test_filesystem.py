@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,51 @@ async def test_write_file_without_content_raises(
 ) -> None:
     with pytest.raises(ValueError):
         await tool.execute({"action": "write_file", "path": "a.txt"}, ctx)
+
+
+async def test_edit_file_replaces_a_unique_block_and_reports_diff(
+    tool: FilesystemTool, ctx: ToolContext, root: Path
+) -> None:
+    path = root / "run.py"
+    path.write_bytes(b"header\r\nreturn 0\r\nfooter")
+    path.chmod(0o750)
+    assert "edit_file" in tool.spec.parameters["properties"]["action"]["enum"]
+    diff = await tool.execute(
+        {"action": "edit_file", "path": "run.py", "old_text": "return 0", "new_text": "return 1"},
+        ctx,
+    )
+    assert path.read_bytes() == b"header\r\nreturn 1\r\nfooter"
+    assert path.stat().st_mode & 0o777 == 0o750
+    assert "run.py" in diff and "-return 0" in diff and "+return 1" in diff
+
+
+@pytest.mark.parametrize("old", ["", "missing", "aa"])
+async def test_edit_file_rejects_empty_missing_or_overlapping_matches(
+    tool: FilesystemTool, ctx: ToolContext, root: Path, old: str
+) -> None:
+    path = root / "notes.txt"
+    path.write_bytes(b"aaa\n")
+    with pytest.raises(ValueError, match="old_text"):
+        await tool.execute(
+            {"action": "edit_file", "path": "notes.txt", "old_text": old, "new_text": "x"}, ctx
+        )
+    assert path.read_bytes() == b"aaa\n"
+
+
+async def test_independent_parallel_edits_on_one_file(
+    tool: FilesystemTool, ctx: ToolContext, root: Path
+) -> None:
+    path = root / "notes.txt"
+    path.write_text("one\ntwo\n")
+    await asyncio.gather(
+        *(
+            tool.execute(
+                {"action": "edit_file", "path": path.name, "old_text": old, "new_text": ""}, ctx
+            )
+            for old in ("one\n", "two\n")
+        )
+    )
+    assert path.read_text() == ""
 
 
 async def test_list_dir_sorted(tool: FilesystemTool, ctx: ToolContext, root: Path) -> None:
