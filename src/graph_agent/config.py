@@ -5,7 +5,7 @@ from typing import Literal
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ModelConfig(BaseModel):
@@ -121,6 +121,40 @@ class MCPConfig(BaseModel):
     servers: list[MCPServerConfig] = Field(default_factory=list)
 
 
+class SubagentProfile(BaseModel):
+    """A named worker the brain can delegate to: model, tools and limits."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    tools: list[str] = Field(default_factory=list)
+    max_iterations: int = Field(default=15, gt=0)
+    timeout_seconds: int = Field(default=300, gt=0)
+    max_tokens: int | None = None
+
+    @field_validator("description")
+    @classmethod
+    def _description_not_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("description must not be blank")
+        return stripped
+
+    @field_validator("tools")
+    @classmethod
+    def _no_delegate_tool(cls, value: list[str]) -> list[str]:
+        if "delegate" in value:
+            raise ValueError("subagent profiles must not include the delegate tool")
+        return value
+
+
+class SubagentsConfig(BaseModel):
+    enabled: bool = False
+    max_depth: int = Field(default=1, ge=1)
+    profiles: dict[str, SubagentProfile] = Field(default_factory=dict)
+
+
 class FilesystemToolConfig(BaseModel):
     enabled: bool = True
     root: Path = Path("data/workspace")
@@ -173,6 +207,7 @@ class AppConfig(BaseModel):
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+    subagents: SubagentsConfig = Field(default_factory=SubagentsConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 

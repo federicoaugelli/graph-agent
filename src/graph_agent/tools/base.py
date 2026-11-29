@@ -58,6 +58,15 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self._tools)
 
+    def subset(self, names: list[str]) -> ToolRegistry:
+        """Return a new registry with only the named tools; unknown names raise."""
+        restricted = ToolRegistry()
+        for name in names:
+            if name not in self._tools:
+                raise ValueError(f"unknown tool: {name}")
+            restricted.register(self._tools[name])
+        return restricted
+
     def to_openai_schema(self) -> list[dict[str, Any]]:
         return [
             convert_to_openai_tool(

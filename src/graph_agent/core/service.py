@@ -38,6 +38,7 @@ from graph_agent.memory import MemoryStore
 from graph_agent.models.llm import LLMBackend, OpenAICompatBackend
 from graph_agent.skills import SkillStore
 from graph_agent.tools import (
+    DelegateTool,
     FilesystemTool,
     SendFileTool,
     ToolRegistry,
@@ -71,6 +72,8 @@ class AgentService:
         self._graph: CompiledStateGraph | None = None
         self._backend: LLMBackend | None = None
         self._registry: ToolRegistry | None = None
+        self._profile_graphs: dict[str, CompiledStateGraph] = {}
+        self._profile_backends: dict[str, LLMBackend] = {}
         self._checkpointer: AsyncSqliteSaver | None = None
         self._db_conn: aiosqlite.Connection | None = None
         self._memory: MemoryStore | None = None
@@ -99,13 +102,19 @@ class AgentService:
         """
         return self._base_system_prompt()
 
-    async def setup(self, backend: LLMBackend | None = None) -> None:
+    async def setup(
+        self,
+        backend: LLMBackend | None = None,
+        *,
+        profile_backends: dict[str, LLMBackend] | None = None,
+    ) -> None:
         """Initialize LLM backend, tool registry, checkpointer and compile the graph."""
         if self._graph is not None:
             return
 
         backend = backend or OpenAICompatBackend(self.config.models.brain)
         self._backend = backend
+        self._profile_backends = dict(profile_backends or {})
 
         registry = ToolRegistry()
         self._registry = registry
@@ -143,6 +152,9 @@ class AgentService:
             await self._mcp.connect_all()
             self._mcp.register_tools(registry)
 
+        if self.config.subagents.enabled and self.config.subagents.profiles:
+            registry.register(DelegateTool(self, self.config.subagents.profiles))
+
         checkpoint_path = Path(self.config.agent.checkpointer_db)
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -165,11 +177,24 @@ class AgentService:
         prompt = base
         if coding := self.config.agent.coding_instructions:
             prompt = f"{base}\n\n{coding}" if base else coding
+        if guidance := self._subagent_guidance():
+            prompt = f"{prompt}\n\n{guidance}" if prompt else guidance
         if self._skills is not None:
             prompt = self._skills.compose(prompt)
         if self._memory is not None:
             prompt = self._memory.compose(prompt)
         return prompt
+
+    def _subagent_guidance(self) -> str | None:
+        subagents = self.config.subagents
+        if not subagents.enabled or not subagents.profiles:
+            return None
+        return (
+            "You may delegate long, clearly separable subtasks with the delegate tool, "
+            "choosing the profile whose description matches the task. Delegate only when "
+            "necessary: answering directly is cheaper and faster. Workers see only the "
+            "task text you write, so make it self-contained, and rely on their summary."
+        )
 
     def _base_system_prompt(self) -> str | None:
         persona_file = self.config.agent.persona_file
@@ -196,6 +221,8 @@ class AgentService:
         self._checkpointer = None
         self._registry = None
         self._backend = None
+        self._profile_graphs.clear()
+        self._profile_backends.clear()
         self._memory = None
         self._skills = None
         self._default_system_prompt = None
@@ -227,6 +254,59 @@ class AgentService:
 
         async for event in self._guard_stream(input_state, session_id):
             yield event
+
+    async def run_subagent(
+        self,
+        profile_name: str,
+        task: str,
+        *,
+        session_id: str,
+        approval_mode: ApprovalMode | None = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Run a worker profile on its own thread: scoped tools, lean prompt, own limits."""
+        profile = self.config.subagents.profiles[profile_name]
+        graph = await self._profile_graph(profile_name)
+        input_state: AgentState = {
+            "messages": [HumanMessage(content=task)],
+            "session_id": session_id,
+            "iterations": 0,
+            "system_prompt": (
+                "You are a focused worker subagent. "
+                f"Role: {profile.description}\n"
+                "Complete the assigned task, then reply with a concise summary of the result."
+            ),
+        }
+        if approval_mode is not None:
+            input_state["approval_mode"] = approval_mode
+        async for event in self._guard_stream(input_state, session_id, graph=graph):
+            yield event
+
+    async def _profile_graph(self, profile_name: str) -> CompiledStateGraph:
+        cached = self._profile_graphs.get(profile_name)
+        if cached is not None:
+            return cached
+        await self._require_graph()
+        profile = self.config.subagents.profiles[profile_name]
+        backend = self._profile_backends.get(profile_name)
+        if backend is None:
+            brain = self.config.models.brain
+            backend = OpenAICompatBackend(
+                brain.model_copy(
+                    update={
+                        "model": profile.model,
+                        "max_tokens": profile.max_tokens or brain.max_tokens,
+                    }
+                )
+            )
+        graph = build_agent_graph(
+            backend=backend,
+            registry=self.registry.subset(profile.tools),
+            config=self.config,
+            max_iterations=profile.max_iterations,
+            checkpointer=self._checkpointer,
+        )
+        self._profile_graphs[profile_name] = graph
+        return graph
 
     async def set_approval_mode(self, session_id: str, mode: ApprovalMode) -> None:
         """Persist the approval mode for a session (survives restarts)."""
@@ -318,7 +398,12 @@ class AgentService:
             return _approval_event(item)
         return None
 
-    async def _guard_stream(self, graph_input: Any, session_id: str) -> AsyncIterator[Event]:
+    async def _guard_stream(
+        self,
+        graph_input: Any,
+        session_id: str,
+        graph: CompiledStateGraph | None = None,
+    ) -> AsyncIterator[Event]:
         """Relay one run's events while making other runs in the session barge in.
 
         The newest message wins: starting a run cancels the one still in flight
@@ -334,7 +419,7 @@ class AgentService:
 
         async def produce() -> None:
             try:
-                async for event in self._stream_graph(graph_input, session_id):
+                async for event in self._stream_graph(graph_input, session_id, graph=graph):
                     queue.put_nowait(event)
             finally:
                 queue.put_nowait(None)
@@ -365,8 +450,14 @@ class AgentService:
         if self._active.get(session_id) is task:
             del self._active[session_id]
 
-    async def _stream_graph(self, graph_input: Any, session_id: str) -> AsyncIterator[Event]:
-        graph = self._graph
+    async def _stream_graph(
+        self,
+        graph_input: Any,
+        session_id: str,
+        graph: CompiledStateGraph | None = None,
+    ) -> AsyncIterator[Event]:
+        if graph is None:
+            graph = self._graph
         if graph is None:
             raise RuntimeError("service not initialized")
 
