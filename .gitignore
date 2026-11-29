@@ -17,4 +17,6 @@ data/
 # private working notes / agent scratchpads (never published)
 AGENTS.md
 todo.md
+STATO_SESSIONE.md
 deploy/voip-asterisk.md
+deploy/coding-benchmark.md

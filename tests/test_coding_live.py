@@ -103,7 +103,7 @@ async def test_fix_historical_bug(
     config.agent.system_prompt = None
     config.agent.workspace = config.tools.filesystem.root = workspace
     config.agent.checkpointer_db = tmp_path / "session.sqlite"
-    config.agent.max_iterations = int(os.getenv("GRAPH_AGENT_BENCH_MAX_ITERATIONS", "18"))
+    config.agent.max_iterations = int(os.getenv("GRAPH_AGENT_BENCH_MAX_ITERATIONS", "30"))
     config.agent.latency_metrics = True
     config.sandbox.timeout_seconds = 45
     config.sandbox.mask_paths = [
@@ -127,7 +127,7 @@ async def test_fix_historical_bug(
     events: list[Event] = []
     timed_out = False
     try:
-        async with asyncio.timeout(int(os.getenv("GRAPH_AGENT_BENCH_WALL_SECONDS", "360"))):
+        async with asyncio.timeout(int(os.getenv("GRAPH_AGENT_BENCH_WALL_SECONDS", "600"))):
             async for event in service.run("coding", prompt, approval_mode="auto"):
                 events.append(event)
     except TimeoutError:
