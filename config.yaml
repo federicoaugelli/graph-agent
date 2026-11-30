@@ -138,6 +138,27 @@ mcp:
   #   args: ["mcp-server-something"]
   #   env: {}
 
+subagents:
+  # nested worker runs via the delegate tool: the brain hands long, separable
+  # subtasks to cheaper profiles. Depth is capped at 1: workers never receive
+  # the delegate tool. Real profiles belong in config.local.yaml (models and
+  # tools are deployment-specific).
+  enabled: false
+  max_depth: 1
+  profiles: {}
+  # profiles:
+  #   research:
+  #     description: Web research and fact gathering for long, separable questions.
+  #     model: local-small
+  #     tools: [web_search, web_fetch]
+  #     max_iterations: 15
+  #   summarize:
+  #     description: Summarize or extract from long texts; no tools needed.
+  #     model: local-small
+  #     max_iterations: 5
+  #     timeout_seconds: 300
+  #     max_tokens: 4096
+
 tools:
   filesystem:
     enabled: true
