@@ -99,6 +99,15 @@ def _preview(text: str, status: str | None) -> str:
     return _clip_preview(text)
 
 
+def _tool_status(event: ToolCallEvent, spawned: list[str]) -> str:
+    if event.name != "delegate":
+        return WORKING_STATUS.format(name=event.name)
+    profile = str(event.args.get("profile") or "?")
+    if profile not in spawned:
+        spawned.append(profile)
+    return WORKING_STATUS.format(name=f"delegate ({', '.join(spawned)})")
+
+
 class TelegramBot:
     """Telegram transport (aiogram 3, long polling).
 
@@ -284,6 +293,7 @@ class TelegramBot:
 
         placeholder: Message | None = None
         text_parts: list[str] = []
+        spawned: list[str] = []
         status: str | None = None
         approval: ApprovalRequestEvent | None = None
         cancelled = False
@@ -328,7 +338,7 @@ class TelegramBot:
                     status = None
                     await show()
                 elif isinstance(event, ToolCallEvent):
-                    status = WORKING_STATUS.format(name=event.name)
+                    status = _tool_status(event, spawned)
                     await show(force=True)
                 elif isinstance(event, ErrorEvent):
                     text_parts.append(f"\n[error] {event.message}")

@@ -1039,3 +1039,79 @@ async def test_new_message_discards_the_previous_reply(
     assert any(call["text"] == "final answer" for call in recorder.calls)
 
     await service.shutdown()
+
+
+class DelegateStub:
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="delegate",
+            description="Delegate a subtask.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "profile": {"type": "string"},
+                    "task": {"type": "string"},
+                },
+                "required": ["profile", "task"],
+            },
+        )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> Any:
+        return f"summary from {args['profile']}"
+
+
+async def test_working_preview_lists_spawned_subagents(
+    app_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    backend = ScriptedLLMBackend(
+        [
+            [
+                StreamChunk(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="d1",
+                            name="delegate",
+                            args={"profile": "research", "task": "a"},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                )
+            ],
+            [
+                StreamChunk(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="d2",
+                            name="delegate",
+                            args={"profile": "code", "task": "b"},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                )
+            ],
+            text_chunks("fatto"),
+        ]
+    )
+    service = AgentService(app_config)
+    await service.setup(backend)
+    service.registry.register(DelegateStub())
+    bot = TelegramBot(
+        service, TelegramChannelConfig(allowed_user_ids=[USER_ID]), SessionManager(service)
+    )
+    recorder = RecordingBot()
+    bot.bot = recorder  # type: ignore[assignment]
+
+    try:
+        await bot.handle_message(make_message("delega"))
+    finally:
+        await service.shutdown()
+
+    previews = [
+        call["text"]
+        for call in recorder.calls
+        if call["method"] in {"send", "edit"} and "Working: delegate" in call["text"]
+    ]
+    assert any("delegate (research)" in text for text in previews)
+    assert any("delegate (research, code)" in text for text in previews)
