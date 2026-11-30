@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from graph_agent.config import SubagentProfile
 from graph_agent.core.state import ApprovalMode
-from graph_agent.events import ApprovalRequestEvent, DoneEvent, Event
+from graph_agent.events import ApprovalRequestEvent, DoneEvent, ErrorEvent, Event
 from graph_agent.tools.base import ToolContext, ToolSpec
 
 
@@ -74,6 +74,7 @@ class DelegateTool:
         child_id = f"{ctx.session_id}:sub:{uuid4().hex[:8]}"
         approval_mode = await self._runner.get_approval_mode(ctx.session_id)
         summary: str | None = None
+        failure: str | None = None
         try:
             async with asyncio.timeout(profile.timeout_seconds):
                 stream = self._runner.run_subagent(
@@ -86,6 +87,9 @@ class DelegateTool:
                                 f"subagent '{profile_name}' needs approval for '{event.name}'; "
                                 "handle this task directly instead"
                             )
+                        if isinstance(event, ErrorEvent):
+                            failure = event.message
+                            break
                         if isinstance(event, DoneEvent):
                             summary = event.final_text
         except TimeoutError:
@@ -95,6 +99,8 @@ class DelegateTool:
         finally:
             await self._runner.delete_thread(child_id)
 
+        if failure is not None:
+            raise ValueError(f"subagent '{profile_name}' failed: {failure}")
         if summary is None or not summary.strip():
             raise ValueError(f"subagent '{profile_name}' returned no summary")
         return summary

@@ -192,8 +192,10 @@ class AgentService:
         return (
             "You may delegate long, clearly separable subtasks with the delegate tool, "
             "choosing the profile whose description matches the task. Delegate only when "
-            "necessary: answering directly is cheaper and faster. Workers see only the "
-            "task text you write, so make it self-contained, and rely on their summary."
+            "necessary: answering directly is cheaper and faster, but if the user "
+            "explicitly asks to use a subagent or the delegate tool, always delegate to "
+            "the matching profile. Workers see only the task text you write, so make it "
+            "self-contained, and rely on their summary."
         )
 
     def _base_system_prompt(self) -> str | None:

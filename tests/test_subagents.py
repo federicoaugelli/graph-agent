@@ -191,6 +191,27 @@ async def test_worker_timeout_is_error(app_config: AppConfig) -> None:
     await service.shutdown()
 
 
+async def test_worker_llm_error_is_tool_error(app_config: AppConfig) -> None:
+    _enable_research(app_config)
+    brain = _brain({"profile": "research", "task": "work"}, "recovered")
+    worker = ScriptedLLMBackend([[StreamChunk(finish_reason="length")]])
+    service = AgentService(app_config)
+    await service.setup(brain, profile_backends={"research": worker})
+    service.registry.register(EchoTool())
+
+    events = [event async for event in service.run("s1", "go")]
+
+    results = [
+        event for event in events if isinstance(event, ToolResultEvent) and event.name == "delegate"
+    ]
+    assert results[0].is_error is True
+    assert "failed" in str(results[0].result)
+    assert isinstance(events[-1], DoneEvent)
+    assert events[-1].final_text == "recovered"
+
+    await service.shutdown()
+
+
 async def test_worker_approval_request_blocks_delegation(app_config: AppConfig) -> None:
     _enable_research(app_config, tools=["shell"])
     brain = _brain({"profile": "research", "task": "run ls"}, "handled directly")
@@ -234,6 +255,7 @@ async def test_disabled_hides_delegate_and_guidance(app_config: AppConfig) -> No
     assert "delegate" in service.registry.names()
     assert service.default_system_prompt is not None
     assert "delegate" in service.default_system_prompt
+    assert "explicitly" in service.default_system_prompt
     await service.shutdown()
 
 
