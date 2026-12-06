@@ -93,10 +93,17 @@ class AudioSocketServer:
         connection = AudioSocketConnection(reader, writer, self._config, greeting=greeting)
         connection.start()
         logger.info("audiosocket call started", call_id=call_id, outbound=outbound)
+        keepalive = asyncio.create_task(self._keep_session_alive())
         try:
             await self._bridge.handle(connection, await self._sessions.thread_id())
         except Exception:
             logger.exception("audiosocket call failed", call_id=call_id)
         finally:
+            keepalive.cancel()
             await connection.close()
             logger.info("audiosocket call ended", call_id=call_id)
+
+    async def _keep_session_alive(self) -> None:
+        while True:
+            await asyncio.sleep(30)
+            self._sessions.touch()

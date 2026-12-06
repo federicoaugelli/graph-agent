@@ -48,7 +48,7 @@ async def test_reset_from_cold_purges_target_thread() -> None:
     assert store.deleted == ["shared:1"]
 
 
-async def test_ttl_expiry_resets() -> None:
+async def test_ttl_expiry_resets_but_archives_previous() -> None:
     store = FakeStore()
     now = [0.0]
     sessions = SessionManager(store, ttl_minutes=1, clock=lambda: now[0])
@@ -57,7 +57,21 @@ async def test_ttl_expiry_resets() -> None:
     now[0] = 61.0
 
     assert await sessions.thread_id() == "shared:2"
-    assert store.deleted == ["shared:1"]
+    assert store.deleted == []
+
+
+async def test_touch_keeps_active_session_fresh() -> None:
+    store = FakeStore()
+    now = [0.0]
+    sessions = SessionManager(store, ttl_minutes=1, clock=lambda: now[0])
+    assert await sessions.thread_id() == "shared:1"
+
+    now[0] = 50.0
+    sessions.touch()
+    now[0] = 100.0
+
+    assert await sessions.thread_id() == "shared:1"
+    assert store.deleted == []
 
 
 async def test_no_ttl_keeps_thread_id() -> None:

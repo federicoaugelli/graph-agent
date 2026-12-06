@@ -158,6 +158,7 @@ async def test_list_returns_jobs(
             "trigger_args": fake_scheduler.added[0].trigger_args,
             "session_id": "cron:j1",
             "output_channel": "telegram",
+            "script": None,
         }
     ]
 
@@ -230,3 +231,22 @@ async def test_tool_with_real_scheduler_roundtrip(tmp_path: Path, ctx: ToolConte
         assert await real_tool.execute({"action": "list"}, ctx) == []
     finally:
         await scheduler.shutdown()
+
+
+async def test_schedule_with_pre_run_script(
+    tool: ScheduleTool, fake_scheduler: FakeScheduler, ctx: ToolContext
+) -> None:
+    await tool.execute(
+        {
+            "action": "schedule",
+            "prompt": "riassumi",
+            "trigger": "interval",
+            "interval_seconds": 3600,
+            "script": "python3 collect.py",
+        },
+        ctx,
+    )
+
+    assert fake_scheduler.added[0].script == "python3 collect.py"
+    listed = await tool.execute({"action": "list"}, ctx)
+    assert listed[0]["script"] == "python3 collect.py"

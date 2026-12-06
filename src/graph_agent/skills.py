@@ -9,9 +9,10 @@ SKILL_FILENAME = "SKILL.md"
 
 _INDEX_HEADER = (
     "## Skills\n\n"
-    "You have the following skills available. When a task matches a skill's "
-    "description, read its `SKILL.md` with the filesystem tool and follow its "
-    "instructions."
+    "You have the following skills available. BEFORE starting a task that matches "
+    "a skill's description, read its `SKILL.md` with the filesystem tool and follow "
+    "its instructions: skills contain verified endpoints, procedures and known "
+    "pitfalls that save blind exploration."
 )
 
 

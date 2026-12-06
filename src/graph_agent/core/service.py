@@ -9,7 +9,6 @@ from typing import Any, cast
 
 import aiosqlite
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage
-from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph.state import CompiledStateGraph
@@ -17,7 +16,7 @@ from langgraph.types import Command
 
 from graph_agent.bus import EventBus
 from graph_agent.config import AppConfig
-from graph_agent.core.compaction import compact
+from graph_agent.core.compaction import compact, estimate_context_tokens
 from graph_agent.core.graph import build_agent_graph
 from graph_agent.core.metrics import RunMetrics, reset_run_metrics, start_run_metrics
 from graph_agent.core.state import AgentState, ApprovalMode
@@ -39,12 +38,14 @@ from graph_agent.models.llm import LLMBackend, OpenAICompatBackend
 from graph_agent.skills import SkillStore
 from graph_agent.tools import (
     DelegateTool,
+    ExecuteCodeTool,
     FilesystemTool,
     SendFileTool,
     ToolRegistry,
     WebFetchTool,
     WebSearchTool,
 )
+from graph_agent.tools.process import ProcessRegistry, ProcessTool
 from graph_agent.tools.shell import ShellTool
 
 _EVENT_TYPES = (
@@ -69,6 +70,7 @@ class AgentService:
     def __init__(self, config: AppConfig, bus: EventBus | None = None) -> None:
         self.config = config
         self.bus = bus or EventBus()
+        self._processes = ProcessRegistry()
         self._graph: CompiledStateGraph | None = None
         self._backend: LLMBackend | None = None
         self._registry: ToolRegistry | None = None
@@ -145,7 +147,13 @@ class AgentService:
             registry.register(WebFetchTool(self.config.tools.web_fetch))
 
         if self.config.tools.shell.enabled:
-            registry.register(ShellTool(self.config.sandbox))
+            registry.register(ShellTool(self.config.sandbox, registry=self._processes))
+            registry.register(ProcessTool(self._processes, self.config.sandbox))
+
+        if self.config.tools.execute_code.enabled:
+            registry.register(
+                ExecuteCodeTool(self.config.tools.execute_code, self.config.sandbox, registry)
+            )
 
         if self.config.mcp.servers:
             self._mcp = MCPClientManager(self.config.mcp.servers)
@@ -210,6 +218,8 @@ class AgentService:
         for task in list(self._active.values()):
             await _cancel_task(task)
         self._active.clear()
+
+        await self._processes.shutdown()
 
         if self._db_conn is not None:
             await self._db_conn.close()
@@ -328,7 +338,7 @@ class AgentService:
     async def context_stats(self, session_id: str) -> tuple[int, int]:
         """Return (message_count, approximate_tokens) for a session's context."""
         messages = await self._thread_messages(session_id)
-        return len(messages), count_tokens_approximately(messages)
+        return len(messages), estimate_context_tokens(messages)
 
     async def compact_session(self, session_id: str) -> bool:
         """Force an immediate compaction of a session. Returns False if nothing to do."""

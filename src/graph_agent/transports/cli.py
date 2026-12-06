@@ -38,7 +38,7 @@ async def run_cli(service: AgentService, sessions: SessionManager) -> None:
             print(f"[new session] {session_id}")
             continue
         stream = service.run(session_id, user_input)
-        await _drain_stream(loop, service, session_id, stream)
+        await _drain_stream(loop, service, session_id, stream, sessions)
 
 
 async def _drain_stream(
@@ -46,10 +46,12 @@ async def _drain_stream(
     service: AgentService,
     session_id: str,
     stream: AsyncIterator[Event],
+    sessions: SessionManager,
 ) -> None:
     while True:
         approval: ApprovalRequestEvent | None = None
         async for event in stream:
+            sessions.touch()
             _render(event)
             if isinstance(event, ApprovalRequestEvent):
                 approval = event

@@ -22,9 +22,15 @@ class FakeRunner:
         *,
         timeout_seconds: int,
         workspace: Path,
+        session_id: str = "",
     ) -> ExecResult:
         self.calls.append(
-            {"command": command, "timeout_seconds": timeout_seconds, "workspace": workspace}
+            {
+                "command": command,
+                "timeout_seconds": timeout_seconds,
+                "workspace": workspace,
+                "session_id": session_id,
+            }
         )
         if self.error is not None:
             raise self.error
@@ -60,7 +66,12 @@ async def test_execute_delegates_to_runner_with_defaults(
     result = await tool.execute({"command": "echo hi"}, ctx)
 
     assert runner.calls == [
-        {"command": "echo hi", "timeout_seconds": 120, "workspace": Path("/tmp/ws")}
+        {
+            "command": "echo hi",
+            "timeout_seconds": 120,
+            "workspace": Path("/tmp/ws"),
+            "session_id": "t",
+        }
     ]
     assert result == {"stdout": "out", "stderr": "", "exit_code": 0}
 
@@ -90,16 +101,17 @@ async def test_execute_rejects_blank_command(app_config: AppConfig) -> None:
 
 async def test_execute_truncates_long_stdout(app_config: AppConfig) -> None:
     app_config.sandbox.max_output_bytes = 100
-    runner = FakeRunner(ExecResult(stdout="A" * 500, stderr="B" * 500, exit_code=0))
+    runner = FakeRunner(ExecResult(stdout="A" * 400 + "END", stderr="B" * 500, exit_code=0))
     tool = make_tool(app_config, runner)
     ctx = make_ctx(app_config)
 
     result = await tool.execute({"command": "x"}, ctx)
 
     assert result["stdout"].startswith("A")
-    assert "[truncated" in result["stdout"]
-    assert len(result["stdout"].encode()) <= 100 + 64
-    assert len(result["stderr"].encode()) <= 100 + 64
+    assert result["stdout"].endswith("END")
+    assert "chars truncated" in result["stdout"]
+    assert len(result["stdout"]) <= 100
+    assert len(result["stderr"]) <= 100
 
 
 async def test_execute_leaves_short_output_untouched(app_config: AppConfig) -> None:

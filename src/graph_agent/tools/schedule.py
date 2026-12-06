@@ -31,8 +31,11 @@ class ScheduleTool:
                 "Use trigger 'date' with delay_seconds for one-shot reminders, "
                 "'interval' with interval_seconds for repeated tasks, or 'cron' with a "
                 "crontab for calendar schedules. Jobs run unattended (tool approval is "
-                "disabled) and report their result to the output channel. Also lists and "
-                "cancels existing jobs."
+                "disabled) and report their result to the output channel. Optional "
+                "'script': a sandbox shell command run BEFORE the agent, whose output is "
+                "appended to the prompt (use it for deterministic data collection). If "
+                "the job has nothing to report, the prompt should instruct the agent to "
+                "reply exactly NO_REPLY to skip delivery. Also lists and cancels jobs."
             ),
             parameters={
                 "type": "object",
@@ -71,6 +74,13 @@ class ScheduleTool:
                         "type": "string",
                         "description": "Thread id for the job (default 'cron:{job_id}').",
                     },
+                    "script": {
+                        "type": "string",
+                        "description": (
+                            "Optional sandbox shell command run before the agent; its "
+                            "output is appended to the prompt."
+                        ),
+                    },
                 },
                 "required": ["action"],
             },
@@ -104,6 +114,7 @@ class ScheduleTool:
             trigger_args=trigger_args,
             session_id=args.get("session_id") or f"cron:{job_id}",
             output_channel=args.get("output_channel") or DEFAULT_OUTPUT_CHANNEL,
+            script=args.get("script") or None,
         )
         await self.scheduler.add_job(job)
         return {"job_id": job.job_id, "trigger": trigger, "trigger_args": trigger_args}
@@ -118,6 +129,7 @@ class ScheduleTool:
                 "trigger_args": job.trigger_args,
                 "session_id": job.session_id,
                 "output_channel": job.output_channel,
+                "script": job.script,
             }
             for job in jobs
         ]

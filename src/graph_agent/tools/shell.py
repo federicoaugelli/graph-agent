@@ -1,23 +1,23 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
-import signal
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 from graph_agent.config import SandboxConfig
 from graph_agent.tools.base import ToolContext, ToolSpec
+from graph_agent.tools.output import clip_text
+from graph_agent.tools.process import ManagedProcess, ProcessRegistry
 
 
 @dataclass(slots=True)
 class ExecResult:
     stdout: str
     stderr: str
-    exit_code: int
+    exit_code: int | None
+    process_id: str | None = None
 
 
 class SandboxRunner(Protocol):
@@ -27,14 +27,16 @@ class SandboxRunner(Protocol):
         *,
         timeout_seconds: int,
         workspace: Path,
+        session_id: str = "",
     ) -> ExecResult: ...
 
 
 class BwrapRunner:
     """Run commands jailed by bubblewrap: no daemon, no images, user namespaces."""
 
-    def __init__(self, config: SandboxConfig) -> None:
+    def __init__(self, config: SandboxConfig, registry: ProcessRegistry | None = None) -> None:
         self.config = config
+        self._registry = registry
 
     def _build_argv(self, command: str, workspace: Path) -> list[str]:
         ws = str(Path(workspace).resolve())
@@ -86,42 +88,65 @@ class BwrapRunner:
         ]
         return argv
 
-    async def run(
-        self,
-        command: str,
-        *,
-        timeout_seconds: int,
-        workspace: Path,
-    ) -> ExecResult:
+    async def spawn(self, command: str, *, workspace: Path, session_id: str = "") -> ManagedProcess:
         proc = await asyncio.create_subprocess_exec(
             *self._build_argv(command, workspace),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-        timed_out = False
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        except TimeoutError:
-            timed_out = True
-            with suppress(ProcessLookupError):
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            stdout, stderr = await proc.communicate()
+        return ManagedProcess(proc, command, session_id, self.config.process_buffer_bytes)
 
-        out = stdout.decode("utf-8", errors="replace")
-        err = stderr.decode("utf-8", errors="replace")
-        if timed_out:
-            err = f"command timed out after {timeout_seconds}s\n{err}"
-            return ExecResult(stdout=out, stderr=err, exit_code=-1)
-        return ExecResult(stdout=out, stderr=err, exit_code=proc.returncode or 0)
+    async def run(
+        self,
+        command: str,
+        *,
+        timeout_seconds: int,
+        workspace: Path,
+        session_id: str = "",
+    ) -> ExecResult:
+        handle = await self.spawn(command, workspace=workspace, session_id=session_id)
+        if await handle.wait(timeout_seconds):
+            return ExecResult(
+                stdout=handle.stdout.text(),
+                stderr=handle.stderr.text(),
+                exit_code=handle.exit_code or 0,
+            )
+
+        if self._registry is None:
+            handle.kill()
+            await handle.wait()
+            return ExecResult(
+                stdout=handle.stdout.text(),
+                stderr=f"command timed out after {timeout_seconds}s\n{handle.stderr.text()}",
+                exit_code=-1,
+            )
+
+        process_id = self._registry.register(handle)
+        return ExecResult(
+            stdout=handle.stdout.text(),
+            stderr=(
+                f"command still running after {timeout_seconds}s: promoted to background "
+                f"process '{process_id}'. Use the process tool (poll/log/wait/kill) to "
+                f"follow it; do not relaunch the same command.\n{handle.stderr.text()}"
+            ),
+            exit_code=None,
+            process_id=process_id,
+        )
 
 
 class ShellTool:
     """Execute shell commands jailed by bubblewrap."""
 
-    def __init__(self, config: SandboxConfig, runner: SandboxRunner | None = None) -> None:
+    def __init__(
+        self,
+        config: SandboxConfig,
+        runner: SandboxRunner | None = None,
+        registry: ProcessRegistry | None = None,
+    ) -> None:
         self.config = config
         self._runner = runner
+        self._registry = registry
         self._denied: list[re.Pattern[str]] = []
         for pattern in config.deny_patterns:
             try:
@@ -133,7 +158,11 @@ class ShellTool:
     def spec(self) -> ToolSpec:
         return ToolSpec(
             name="shell",
-            description="Execute a shell command inside the bubblewrap sandbox.",
+            description=(
+                "Execute a shell command inside the bubblewrap sandbox. A command still "
+                "running at the timeout is promoted to a background process (process_id "
+                "in the result) instead of being killed; follow it with the process tool."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
@@ -164,23 +193,23 @@ class ShellTool:
         )
 
         if self._runner is None:
-            self._runner = BwrapRunner(self.config)
+            self._runner = BwrapRunner(self.config, registry=self._registry)
         result = await self._runner.run(
             command,
             timeout_seconds=timeout,
             workspace=ctx.workspace,
+            session_id=ctx.session_id,
         )
 
-        return {
+        output: dict[str, Any] = {
             "stdout": self._truncate(result.stdout),
             "stderr": self._truncate(result.stderr),
             "exit_code": result.exit_code,
         }
+        if result.process_id is not None:
+            output["process_id"] = result.process_id
+            output["status"] = "running_in_background"
+        return output
 
     def _truncate(self, text: str) -> str:
-        limit = self.config.max_output_bytes
-        encoded = text.encode()
-        if len(encoded) <= limit:
-            return text
-        clipped = encoded[:limit].decode("utf-8", errors="ignore")
-        return f"{clipped}\n...[truncated {len(encoded) - limit} bytes]"
+        return clip_text(text, self.config.max_output_bytes)

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from langchain_core.messages import BaseMessage, RemoveMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    RemoveMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
@@ -15,6 +21,41 @@ SUMMARY_INSTRUCTIONS = (
 )
 
 SUMMARY_PREFIX = "[Conversation summary]\n"
+
+
+def estimate_context_tokens(messages: list[BaseMessage]) -> int:
+    """Estimate the prompt size, anchored on the last provider-reported usage.
+
+    The API's ``input_tokens`` is ground truth for everything up to that call;
+    only messages appended afterwards are estimated. Counting the whole history
+    approximately overestimates JSON-heavy contexts several-fold and triggers
+    compaction far too early.
+    """
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if not isinstance(message, AIMessage) or message.usage_metadata is None:
+            continue
+        input_tokens = message.usage_metadata.get("input_tokens", 0)
+        if input_tokens <= 0:
+            continue
+        anchor = input_tokens + message.usage_metadata.get("output_tokens", 0)
+        tail = messages[index + 1 :]
+        return anchor + (count_tokens_approximately(tail) if tail else 0)
+    return count_tokens_approximately(messages)
+
+
+def _invalidate_usage_anchors(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Drop usage metadata from messages kept across a compaction.
+
+    Their reported ``input_tokens`` refer to the pre-compaction prompt, so they
+    would overestimate the new, much smaller history until the next real call.
+    """
+    return [
+        message.model_copy(update={"usage_metadata": None})
+        if isinstance(message, AIMessage) and message.usage_metadata is not None
+        else message
+        for message in messages
+    ]
 
 
 async def compact(
@@ -32,7 +73,7 @@ async def compact(
     there is nothing to compact.
     """
     messages = repair_tool_call_pairs(messages)
-    if token_limit <= 0 or count_tokens_approximately(messages) <= token_limit:
+    if token_limit <= 0 or estimate_context_tokens(messages) <= token_limit:
         return None
 
     split = len(messages) - max(keep, 0)
@@ -50,4 +91,4 @@ async def compact(
     if not text:
         return None
     summary = SystemMessage(content=f"{SUMMARY_PREFIX}{text}")
-    return [RemoveMessage(id=REMOVE_ALL_MESSAGES), summary, *recent]
+    return [RemoveMessage(id=REMOVE_ALL_MESSAGES), summary, *_invalidate_usage_anchors(recent)]

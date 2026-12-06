@@ -28,6 +28,7 @@ class RecordingRunner:
         *,
         timeout_seconds: int,
         workspace: Path,
+        session_id: str = "",
     ) -> ExecResult:
         self.executed.append(command)
         return self.result

@@ -155,7 +155,7 @@ async def test_repeated_tool_calls_are_short_circuited(app_config: AppConfig) ->
 
 
 async def test_tool_output_is_truncated(app_config: AppConfig) -> None:
-    app_config.agent.max_tool_output_chars = 20
+    app_config.agent.max_tool_output_chars = 60
     backend = ScriptedLLMBackend(
         [
             [

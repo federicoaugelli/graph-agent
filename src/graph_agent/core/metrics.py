@@ -29,6 +29,7 @@ class RunMetrics:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     signatures: dict[tuple[str, str], int] = field(default_factory=dict)
+    budget_notice_sent: bool = False
     policy_state: RunState = field(default_factory=RunState)
 
     def record_usage(self, chunk: StreamChunk) -> None:

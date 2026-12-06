@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
@@ -23,11 +23,19 @@ from graph_agent.core.state import AgentState, resolve_approval_mode
 from graph_agent.events import ErrorEvent, FileEvent, TokenEvent, ToolCallEvent, ToolResultEvent
 from graph_agent.models.llm import LLMBackend
 from graph_agent.tools.base import ToolContext, ToolRegistry
+from graph_agent.tools.output import SPILL_DIRNAME, clip_text
 from graph_agent.tools.policy import (
     SearchBudgetPolicy,
     SearchDedupPolicy,
     ToolCallInfo,
     ToolPolicyRegistry,
+)
+
+WRAP_UP_INSTRUCTION = (
+    "[system] The iteration budget for this run is exhausted and tools are disabled. "
+    "Respond with text only: state that the iteration limit was reached, summarize what "
+    "was accomplished (concrete results and file paths), list what remains unfinished, "
+    "and recommend the next step. Do not ask questions or promise future actions."
 )
 
 
@@ -45,6 +53,7 @@ def build_agent_graph(
     resolved_keep = config.agent.compaction_keep_messages
     output_limit = config.agent.max_tool_output_chars
     repeat_limit = config.agent.repeat_tool_call_limit
+    notice_ratio = config.agent.budget_notice_ratio
     workspace = Path(config.agent.workspace)
 
     policies = ToolPolicyRegistry()
@@ -74,6 +83,8 @@ def build_agent_graph(
         text_parts: list[str] = []
         tool_calls: list[Any] = []
         finish_reason: str | None = None
+        prompt_tokens: int | None = None
+        completion_tokens: int | None = None
 
         messages = repair_tool_call_pairs(list(state["messages"]))
 
@@ -93,6 +104,10 @@ def build_agent_graph(
                         tool_calls = list(chunk.tool_calls)
                     if chunk.finish_reason:
                         finish_reason = chunk.finish_reason
+                    if chunk.prompt_tokens is not None:
+                        prompt_tokens = chunk.prompt_tokens
+                    if chunk.completion_tokens is not None:
+                        completion_tokens = chunk.completion_tokens
 
                     if metrics is not None:
                         metrics.record_usage(chunk)
@@ -109,6 +124,14 @@ def build_agent_graph(
                 "iterations": state["iterations"] + 1,
             }
 
+        usage_metadata = None
+        if prompt_tokens is not None:
+            output_tokens = completion_tokens or 0
+            usage_metadata = {
+                "input_tokens": prompt_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": prompt_tokens + output_tokens,
+            }
         ai_message = AIMessage(
             content=text,
             tool_calls=[
@@ -120,6 +143,7 @@ def build_agent_graph(
                 }
                 for tool_call in tool_calls
             ],
+            usage_metadata=usage_metadata,
         )
 
         return {
@@ -178,7 +202,7 @@ def build_agent_graph(
                     }
                 )
                 return ToolMessage(
-                    content=_tool_message_content(decision.result, output_limit),
+                    content=_tool_message_content(decision.result, output_limit, workspace),
                     tool_call_id=call_id,
                 )
 
@@ -236,6 +260,7 @@ def build_agent_graph(
                     workspace=workspace,
                     config=config,
                     state=run_state,
+                    approval_mode=resolve_approval_mode(state),
                 ),
             )
         except Exception as exc:
@@ -259,18 +284,28 @@ def build_agent_graph(
                 )
             }
         )
-        return ToolMessage(
-            content=_tool_message_content(result, output_limit), tool_call_id=call_id
-        )
+        content = _tool_message_content(result, output_limit, workspace)
+        used = int(state.get("iterations", 0))
+        if (
+            notice_ratio > 0
+            and metrics is not None
+            and not metrics.budget_notice_sent
+            and used >= notice_ratio * resolved_max_iterations
+        ):
+            metrics.budget_notice_sent = True
+            content += (
+                f"\n\n[iteration budget: {used}/{resolved_max_iterations} used. Checkpoint "
+                "durable progress to workspace files now, then continue toward the deliverable.]"
+            )
+        return ToolMessage(content=content, tool_call_id=call_id)
 
     async def limit_node(state: AgentState) -> dict[str, object]:
+        """Land gracefully at the iteration cap: one toolless wrap-up call.
+
+        The model summarizes done/remaining/next instead of the run ending with
+        nothing; a canned notice is the fallback if the wrap-up call fails.
+        """
         writer = get_stream_writer()
-        message = (
-            f"I stopped after reaching the maximum of {resolved_max_iterations} iterations "
-            "without producing a final answer: the last requested tool calls were not executed. "
-            "Refine the request, or raise agent.max_iterations."
-        )
-        writer({"event": TokenEvent(delta=message)})
         outputs: list[BaseMessage] = []
         last_message = state["messages"][-1]
         if isinstance(last_message, AIMessage) and last_message.tool_calls:
@@ -281,7 +316,30 @@ def build_agent_graph(
                         tool_call_id=str(tool_call["id"]),
                     )
                 )
-        outputs.append(AIMessage(content=message))
+
+        history = repair_tool_call_pairs(list(state["messages"])) + outputs
+        system_prompt = state.get("system_prompt")
+        if system_prompt:
+            history = [SystemMessage(content=system_prompt), *history]
+        instruction = HumanMessage(content=WRAP_UP_INSTRUCTION)
+        summary = ""
+        try:
+            with measure_llm_call() as metrics:
+                response = await backend.acomplete([*history, instruction])
+                if metrics is not None:
+                    metrics.record_usage(response)
+            summary = response.delta_text.strip()
+        except Exception:
+            summary = ""
+        if not summary:
+            summary = (
+                f"I stopped after reaching the maximum of {resolved_max_iterations} iterations "
+                "without producing a final answer: the last requested tool calls were not "
+                "executed. Refine the request, or raise agent.max_iterations."
+            )
+        writer({"event": TokenEvent(delta=summary)})
+        outputs.append(instruction)
+        outputs.append(AIMessage(content=summary))
         return {"messages": outputs}
 
     def should_continue(state: AgentState) -> str:
@@ -314,10 +372,8 @@ def build_agent_graph(
     return builder.compile(checkpointer=checkpointer)
 
 
-def _tool_message_content(result: Any, max_chars: int) -> str:
+def _tool_message_content(result: Any, max_chars: int, workspace: Path) -> str:
     content = (
         result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
     )
-    if max_chars > 0 and len(content) > max_chars:
-        return f"{content[:max_chars]}\n...[truncated {len(content) - max_chars} chars]"
-    return content
+    return clip_text(content, max_chars, spill_dir=workspace / SPILL_DIRNAME, label="tool")

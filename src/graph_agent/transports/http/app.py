@@ -86,11 +86,14 @@ def _approval_suffix(approval: ApprovalRequestEvent, session_id: str) -> str:
     )
 
 
-async def _collect_stream(stream: AsyncIterator[Event]) -> tuple[str, ApprovalRequestEvent | None]:
+async def _collect_stream(
+    stream: AsyncIterator[Event], sessions: SessionManager
+) -> tuple[str, ApprovalRequestEvent | None]:
     parts: list[str] = []
     approval: ApprovalRequestEvent | None = None
 
     async for event in stream:
+        sessions.touch()
         if isinstance(event, TokenEvent):
             parts.append(event.delta)
         elif isinstance(event, ErrorEvent):
@@ -233,6 +236,7 @@ def create_app(
 
         approval: ApprovalRequestEvent | None = None
         async for event in stream:
+            sessions.touch()
             if isinstance(event, TokenEvent):
                 yield chunk({"content": event.delta})
             elif isinstance(event, ErrorEvent):
@@ -283,7 +287,8 @@ def create_app(
                 user_input,
                 approval_mode="auto",
                 system_prompt=HTTP_SYSTEM_PROMPT,
-            )
+            ),
+            sessions,
         )
         return _completion_body(request.model, text, approval, identifier)
 
@@ -300,7 +305,7 @@ def create_app(
             )
 
         text, next_approval = await _collect_stream(
-            service.resume(thread_id, approval_id, request.approved)
+            service.resume(thread_id, approval_id, request.approved), sessions
         )
         return _completion_body("graph-agent", text, next_approval, session_id)
 

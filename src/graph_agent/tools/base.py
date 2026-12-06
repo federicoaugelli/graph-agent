@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from graph_agent.config import AppConfig
 from graph_agent.tools.policy import RunState
+
+if TYPE_CHECKING:
+    from graph_agent.core.state import ApprovalMode
 
 
 @dataclass(slots=True)
@@ -24,6 +27,7 @@ class ToolContext:
     workspace: Path
     config: AppConfig
     state: RunState | None = None
+    approval_mode: ApprovalMode | None = None
 
 
 class Tool(Protocol):

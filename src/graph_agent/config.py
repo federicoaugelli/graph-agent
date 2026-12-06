@@ -35,6 +35,7 @@ class AgentConfig(BaseModel):
     latency_metrics: bool = False
     max_tool_output_chars: int = 20_000
     repeat_tool_call_limit: int = 3
+    budget_notice_ratio: float = 0.8
 
 
 class MemoryConfig(BaseModel):
@@ -49,7 +50,8 @@ class SkillsConfig(BaseModel):
 
 class SandboxConfig(BaseModel):
     timeout_seconds: int = 120
-    max_output_bytes: int = 20_000
+    max_output_bytes: int = 200_000
+    process_buffer_bytes: int = 1_000_000
     approval_required: bool = True
     network: bool = False
     writable_binds: dict[str, str] = Field(default_factory=dict)
@@ -184,11 +186,20 @@ class WebFetchToolConfig(BaseModel):
     allow_private_hosts: bool = False
 
 
+class CodeExecutionConfig(BaseModel):
+    enabled: bool = False
+    timeout_seconds: int = 300
+    max_timeout_seconds: int = 600
+    max_nested_calls: int = 50
+    approval_required: bool = True
+
+
 class ToolsConfig(BaseModel):
     filesystem: FilesystemToolConfig = Field(default_factory=FilesystemToolConfig)
     shell: ShellToolConfig = Field(default_factory=ShellToolConfig)
     web_search: WebSearchToolConfig = Field(default_factory=WebSearchToolConfig)
     web_fetch: WebFetchToolConfig = Field(default_factory=WebFetchToolConfig)
+    execute_code: CodeExecutionConfig = Field(default_factory=CodeExecutionConfig)
 
 
 class LoggingConfig(BaseModel):

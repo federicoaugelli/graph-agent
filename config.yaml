@@ -50,6 +50,11 @@ skills:
 sandbox:
   # shell execution via bubblewrap (deployed on a dedicated VM: no Docker)
   timeout_seconds: 120
+  # commands still running at the timeout are promoted to background (process tool)
+  # per-stream capture cap for shell results (chars, head+tail clip)
+  max_output_bytes: 200000
+  # per-stream ring buffer for background processes (bytes, oldest dropped)
+  process_buffer_bytes: 1000000
   approval_required: true
   # share the host network namespace (needed by curl/pip/apt). Off = no outbound net.
   network: false
@@ -165,6 +170,13 @@ tools:
     root: data/workspace
   shell:
     enabled: true
+  execute_code:
+    # Python scripts in the sandbox that batch tool calls via the ga_tools bridge
+    enabled: false
+    timeout_seconds: 300
+    max_timeout_seconds: 600
+    max_nested_calls: 50
+    approval_required: true
   web_search:
     # real api_base/enable in config.local.yaml (domain not versioned)
     enabled: false

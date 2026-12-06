@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
@@ -65,6 +65,9 @@ TYPING_ACTION = "typing"
 TYPING_REFRESH_SECONDS = 4.0
 STREAM_EDIT_INTERVAL = 1.0
 STREAM_EDIT_MAX_INTERVAL = 8.0
+MAX_PREVIEW_FAILURES = 3
+EDIT_RETRY_DELAY_SECONDS = 0.5
+SEND_RETRY_DELAY_SECONDS = 1.0
 TELEGRAM_MAX_CHARS = 4096
 WORKING_STATUS = "Working: {name}…"
 
@@ -82,9 +85,20 @@ async def send_telegram_html(bot: Bot, chat_id: int, text: str) -> None:
     """
     for chunk in split_telegram_html(markdown_to_telegram_html(text)):
         try:
-            await bot.send_message(chat_id=chat_id, text=chunk, parse_mode=HTML)
+            await _send_with_retry(bot, chat_id, chunk, parse_mode=HTML)
         except TelegramBadRequest:
-            await bot.send_message(chat_id=chat_id, text=html_to_plain(chunk))
+            await _send_with_retry(bot, chat_id, html_to_plain(chunk))
+
+
+async def _send_with_retry(
+    bot: Bot, chat_id: int, text: str, parse_mode: str | None = None
+) -> None:
+    """One retry on network failure: a lost deliverable is worse than a rare duplicate."""
+    try:
+        await bot.send_message(chat_id=chat_id, text=text, parse_mode=parse_mode)
+    except TelegramNetworkError:
+        await asyncio.sleep(SEND_RETRY_DELAY_SECONDS)
+        await bot.send_message(chat_id=chat_id, text=text, parse_mode=parse_mode)
 
 
 def _clip_preview(text: str) -> str:
@@ -286,6 +300,13 @@ class TelegramBot:
         with contextlib.suppress(TelegramBadRequest):
             await self.bot.delete_message(chat_id=chat_id, message_id=message_id)
 
+    async def _edit_preview(self, chat_id: int, message_id: int, text: str) -> None:
+        try:
+            await self.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+        except TelegramNetworkError:
+            await asyncio.sleep(EDIT_RETRY_DELAY_SECONDS)
+            await self.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+
     async def _stream_reply(self, chat_id: int, stream: AsyncIterator[Event]) -> None:
         typing_done = asyncio.Event()
         typing_task = asyncio.create_task(self._keep_typing(chat_id, typing_done))
@@ -299,37 +320,45 @@ class TelegramBot:
         cancelled = False
         last_edit = 0.0
         interval = STREAM_EDIT_INTERVAL
+        preview_failures = 0
+        preview_disabled = False
 
         async def show(force: bool = False) -> None:
-            nonlocal placeholder, last_edit, interval
+            nonlocal placeholder, last_edit, interval, preview_failures, preview_disabled
             current = _preview("".join(text_parts), status)
-            if not current:
+            if not current or preview_disabled:
                 return
             if placeholder is None:
                 typing_done.set()
-                placeholder = await self.bot.send_message(
-                    chat_id=chat_id, text=current, disable_notification=True
-                )
+                try:
+                    placeholder = await self.bot.send_message(
+                        chat_id=chat_id, text=current, disable_notification=True
+                    )
+                except TelegramNetworkError:
+                    preview_disabled = True
+                    return
                 last_edit = time.monotonic()
                 return
             if not force and time.monotonic() - last_edit < interval:
                 return
             try:
-                await self.bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=placeholder.message_id,
-                    text=current,
-                )
+                await self._edit_preview(chat_id, placeholder.message_id, current)
                 interval = STREAM_EDIT_INTERVAL
+                preview_failures = 0
             except TelegramRetryAfter as exc:
                 interval = min(interval * 2, STREAM_EDIT_MAX_INTERVAL)
                 await asyncio.sleep(exc.retry_after)
             except TelegramBadRequest:
                 pass
+            except TelegramNetworkError:
+                preview_failures += 1
+                if preview_failures >= MAX_PREVIEW_FAILURES:
+                    preview_disabled = True
             last_edit = time.monotonic()
 
         try:
             async for event in stream:
+                self.sessions.touch()
                 if isinstance(event, CancelledEvent):
                     cancelled = True
                     break

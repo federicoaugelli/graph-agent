@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, Message
 from langchain_core.messages import BaseMessage
@@ -141,6 +141,47 @@ class NotModifiedBot(RecordingBot):
         raise TelegramBadRequest(
             EditMessageText(chat_id=1, message_id=1, text="x"), "message is not modified"
         )
+
+
+class EditNetworkErrorBot(RecordingBot):
+    """Behaves like a connection reset on every preview edit."""
+
+    async def edit_message_text(self, *args: Any, **kwargs: Any) -> Message:
+        self._record("edit", args, kwargs)
+        raise TelegramNetworkError(
+            EditMessageText(chat_id=1, message_id=1, text="x"), "connection reset"
+        )
+
+
+class FlakyEditBot(RecordingBot):
+    """First preview edit fails with a network error, the retry succeeds."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.edit_failures = 1
+
+    async def edit_message_text(self, *args: Any, **kwargs: Any) -> Message:
+        self._record("edit", args, kwargs)
+        if self.edit_failures > 0:
+            self.edit_failures -= 1
+            raise TelegramNetworkError(
+                EditMessageText(chat_id=1, message_id=1, text="x"), "connection reset"
+            )
+        return self._make_message("")
+
+
+class FlakyFinalSendBot(RecordingBot):
+    """First HTML send (the final answer) fails with a network error."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.send_failures = 1
+
+    async def send_message(self, *args: Any, **kwargs: Any) -> Message:
+        if kwargs.get("parse_mode") is not None and self.send_failures > 0:
+            self.send_failures -= 1
+            raise TelegramNetworkError(SendMessage(chat_id=1, text="x"), "connection reset")
+        return await super().send_message(*args, **kwargs)
 
 
 def make_message(text: str, chat_id: int = CHAT_ID, user_id: int = USER_ID) -> Message:
@@ -340,6 +381,57 @@ async def test_flood_control_does_not_crash_the_handler(
     assert recorder.calls[-1]["text"] == "Hello world"
 
     await service.shutdown()
+
+
+async def _run_with_tool_turns(bot_env: Any, recorder: RecordingBot, rounds: int) -> None:
+    bot, _, backend, service = bot_env
+    registry = service.registry
+    registry.register(EchoTool())
+    backend.responses = [
+        [
+            StreamChunk(
+                tool_calls=[ToolCallRequest(id=f"c{i}", name="echo", args={})],
+                finish_reason="tool_calls",
+            )
+        ]
+        for i in range(rounds)
+    ] + [text_chunks("fatto")]
+    bot.bot = recorder  # type: ignore[assignment]
+    await bot.handle_message(make_message("vai"))
+
+
+async def test_network_error_on_edits_does_not_lose_final_answer(bot_env: Any) -> None:
+    recorder = EditNetworkErrorBot()
+
+    await _run_with_tool_turns(bot_env, recorder, rounds=4)
+
+    assert recorder.calls[-1]["method"] == "send"
+    assert recorder.calls[-1]["text"] == "fatto"
+    edits = [call for call in recorder.calls if call["method"] == "edit"]
+    assert 0 < len(edits) <= 6
+
+
+async def test_preview_edit_retries_once_on_network_error(bot_env: Any) -> None:
+    recorder = FlakyEditBot()
+
+    await _run_with_tool_turns(bot_env, recorder, rounds=2)
+
+    edits = [call for call in recorder.calls if call["method"] == "edit"]
+    assert len(edits) == 2
+    assert edits[0]["text"] == edits[1]["text"]
+    assert recorder.calls[-1]["text"] == "fatto"
+
+
+async def test_final_send_retries_once_on_network_error(bot_env: Any) -> None:
+    bot, _, _, _ = bot_env
+    recorder = FlakyFinalSendBot()
+    bot.bot = recorder  # type: ignore[assignment]
+
+    await bot.handle_message(make_message("saluta"))
+
+    assert recorder.send_failures == 0
+    assert recorder.calls[-1]["method"] == "send"
+    assert recorder.calls[-1]["text"] == "Hello world"
 
 
 class EchoTool:

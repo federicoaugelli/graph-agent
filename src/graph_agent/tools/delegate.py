@@ -3,13 +3,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
 from graph_agent.config import SubagentProfile
-from graph_agent.core.state import ApprovalMode
 from graph_agent.events import ApprovalRequestEvent, DoneEvent, ErrorEvent, Event
 from graph_agent.tools.base import ToolContext, ToolSpec
+
+if TYPE_CHECKING:
+    from graph_agent.core.state import ApprovalMode
 
 
 class SubagentRunner(Protocol):
@@ -44,10 +46,14 @@ class DelegateTool:
         return ToolSpec(
             name="delegate",
             description=(
-                "Delegate a long, self-contained subtask to a specialized worker and get "
-                "back its final summary. Use only for tasks that are clearly separable and "
-                "worth the extra cost; answer directly otherwise. The worker sees only the "
-                "task text you write. Available profiles:\n" + catalog
+                "Delegate a clearly separable subtask to a specialized worker and get back "
+                "its final summary. Delegation keeps your context small: the worker spends "
+                "its own iterations exploring and returns only conclusions. Issue several "
+                "independent delegate calls in the SAME turn to run workers in parallel. "
+                "The worker sees only the task text you write: make it self-contained "
+                "(paths, constraints, what 'done' means). Prefer execute_code for mechanical "
+                "multi-step work (sweeps, pagination, batch probes); prefer delegate for "
+                "open-ended investigation that needs judgment. Available profiles:\n" + catalog
             ),
             parameters={
                 "type": "object",

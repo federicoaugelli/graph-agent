@@ -6,9 +6,11 @@ from typing import Any
 
 import pytest
 
-from graph_agent.config import SchedulerConfig
+from graph_agent.config import AppConfig, ModelConfig, ModelsConfig, SchedulerConfig
 from graph_agent.events import DoneEvent, ErrorEvent, Event, FileEvent
+from graph_agent.scheduler import cron as cron_module
 from graph_agent.scheduler.cron import CronScheduler, JobSpec
+from graph_agent.tools.shell import ExecResult
 
 
 class FakeService:
@@ -19,6 +21,7 @@ class FakeService:
         self.events = events
         self.runs: list[tuple[str, str]] = []
         self.calls: list[dict[str, Any]] = []
+        self.config = AppConfig(models=ModelsConfig(brain=ModelConfig(model="fake")))
 
     async def run(self, session_id: str, user_input: str, **kwargs: Any) -> AsyncIterator[Event]:
         self.runs.append((session_id, user_input))
@@ -302,5 +305,101 @@ async def test_run_once_unknown_job_raises(scheduler_config: SchedulerConfig) ->
     try:
         with pytest.raises(KeyError):
             await sched.run_once("inesistente")
+    finally:
+        await sched.shutdown()
+
+
+async def test_silent_reply_suppresses_delivery(scheduler_config: SchedulerConfig) -> None:
+    service = FakeService(final_text=" NO_REPLY ")
+    sched = CronScheduler(service, scheduler_config)  # type: ignore[arg-type]
+    await sched.start()
+    sink = FakeSink()
+    sched.register_sink("test", sink)
+    try:
+        job = interval_job(job_id="j1")
+        job.output_channel = "test"
+        await sched.add_job(job)
+
+        await sched.run_once("j1")
+
+        assert sink.sent == []
+        assert service.runs == [("cron", "riepilogo")]
+    finally:
+        await sched.shutdown()
+
+
+async def test_silent_reply_still_delivers_files(scheduler_config: SchedulerConfig) -> None:
+    events: list[Event] = [
+        FileEvent(path="/ws/report.txt", caption=None),
+        DoneEvent(session_id="cron", final_text="silent"),
+    ]
+    service = FakeService(events=events)
+    sched = CronScheduler(service, scheduler_config)  # type: ignore[arg-type]
+    await sched.start()
+    sink = FakeSink()
+    sched.register_sink("test", sink)
+    try:
+        job = interval_job(job_id="j1")
+        job.output_channel = "test"
+        await sched.add_job(job)
+
+        await sched.run_once("j1")
+
+        assert sink.files == [("/ws/report.txt", None)]
+        assert sink.sent == []
+    finally:
+        await sched.shutdown()
+
+
+class FakeScriptRunner:
+    def __init__(self, result: ExecResult) -> None:
+        self.result = result
+        self.scripts: list[str] = []
+
+    async def run(self, script: str, *, timeout_seconds: int, workspace: Path) -> ExecResult:
+        self.scripts.append(script)
+        return self.result
+
+
+async def test_pre_run_script_output_feeds_prompt(
+    scheduler_config: SchedulerConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = FakeScriptRunner(ExecResult(stdout="riga dati\n", stderr="", exit_code=0))
+    monkeypatch.setattr(cron_module, "BwrapRunner", lambda config: runner)
+    sched, service = make_scheduler(scheduler_config)
+    await sched.start()
+    try:
+        job = interval_job(job_id="j1", prompt="riassumi i dati")
+        job.script = "python3 collect.py"
+        await sched.add_job(job)
+
+        await sched.run_once("j1")
+
+        assert runner.scripts == ["python3 collect.py"]
+        prompt = service.runs[0][1]
+        assert prompt.startswith("riassumi i dati")
+        assert "[pre-run script exit_code=0]" in prompt
+        assert "riga dati" in prompt
+    finally:
+        await sched.shutdown()
+
+
+async def test_pre_run_script_failure_is_reported_to_model(
+    scheduler_config: SchedulerConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = FakeScriptRunner(ExecResult(stdout="", stderr="boom\n", exit_code=1))
+    monkeypatch.setattr(cron_module, "BwrapRunner", lambda config: runner)
+    sched, service = make_scheduler(scheduler_config)
+    await sched.start()
+    try:
+        job = interval_job(job_id="j1")
+        job.script = "false"
+        await sched.add_job(job)
+
+        await sched.run_once("j1")
+
+        prompt = service.runs[0][1]
+        assert "exit_code=1" in prompt
+        assert "boom" in prompt
     finally:
         await sched.shutdown()

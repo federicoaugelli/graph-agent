@@ -8,24 +8,39 @@ from typing import Any
 import pytest
 
 from graph_agent.config import SandboxConfig
-from graph_agent.tools import shell as shell_module
+from graph_agent.tools import process as process_module
+from graph_agent.tools.process import ProcessRegistry
 from graph_agent.tools.shell import BwrapRunner
+
+
+def _stream(data: bytes) -> asyncio.StreamReader:
+    reader = asyncio.StreamReader()
+    reader.feed_data(data)
+    reader.feed_eof()
+    return reader
 
 
 class FakeProcess:
     def __init__(self, stdout: bytes, stderr: bytes, returncode: int, delay: float = 0.0) -> None:
-        self._stdout = stdout
-        self._stderr = stderr
-        self.returncode = returncode
+        self.stdout = _stream(stdout)
+        self.stderr = _stream(stderr)
+        self.returncode: int | None = None
         self.pid = 4242
-        self._delay = delay
-        self._first = True
+        self._final = returncode
+        self._done = asyncio.Event()
+        if delay:
+            asyncio.get_running_loop().call_later(delay, self._finish)
+        else:
+            self._finish()
 
-    async def communicate(self) -> tuple[bytes, bytes]:
-        if self._first and self._delay:
-            self._first = False
-            await asyncio.sleep(self._delay)
-        return self._stdout, self._stderr
+    def _finish(self) -> None:
+        self.returncode = self._final
+        self._done.set()
+
+    async def wait(self) -> int:
+        await self._done.wait()
+        assert self.returncode is not None
+        return self.returncode
 
 
 class SpawnRecorder:
@@ -50,14 +65,14 @@ def killpg_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
     def fake_killpg(pgid: int, sig: int) -> None:
         calls.append((pgid, sig))
 
-    monkeypatch.setattr(shell_module.os, "getpgid", fake_getpgid)
-    monkeypatch.setattr(shell_module.os, "killpg", fake_killpg)
+    monkeypatch.setattr(process_module.os, "getpgid", fake_getpgid)
+    monkeypatch.setattr(process_module.os, "killpg", fake_killpg)
     return calls
 
 
 def patch_spawn(monkeypatch: pytest.MonkeyPatch, proc: FakeProcess) -> SpawnRecorder:
     recorder = SpawnRecorder(proc)
-    monkeypatch.setattr(shell_module.asyncio, "create_subprocess_exec", recorder)
+    monkeypatch.setattr(process_module.asyncio, "create_subprocess_exec", recorder)
     return recorder
 
 
@@ -187,3 +202,24 @@ async def test_timeout_kills_process_group(
     assert result.exit_code == -1
     assert "timed out" in result.stderr
     assert result.stdout == "partial\n"
+
+
+async def test_timeout_with_registry_promotes_to_background(
+    monkeypatch: pytest.MonkeyPatch, killpg_calls: Any
+) -> None:
+    patch_spawn(monkeypatch, FakeProcess(b"partial\n", b"", 0, delay=1.3))
+    registry = ProcessRegistry()
+    runner = BwrapRunner(SandboxConfig(), registry=registry)
+
+    result = await runner.run(
+        "sleep 100", timeout_seconds=1, workspace=Path("/tmp/ws"), session_id="s1"
+    )
+
+    assert killpg_calls == []
+    assert result.exit_code is None
+    assert result.process_id == "p1"
+    assert "promoted to background" in result.stderr
+    handle = registry.get("p1", "s1")
+    assert await handle.wait(5)
+    assert handle.exit_code == 0
+    assert handle.stdout.text() == "partial\n"

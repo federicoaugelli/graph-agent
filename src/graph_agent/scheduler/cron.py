@@ -15,8 +15,12 @@ from graph_agent.config import SchedulerConfig
 from graph_agent.core.service import AgentService
 from graph_agent.events import DoneEvent, ErrorEvent, FileEvent
 from graph_agent.logging import get_logger
+from graph_agent.tools.output import clip_text
+from graph_agent.tools.shell import BwrapRunner
 
 log = get_logger(__name__)
+
+SILENT_REPLIES = frozenset({"NO_REPLY", "SILENT"})
 
 
 class ChannelSink(Protocol):
@@ -33,6 +37,7 @@ class JobSpec:
     trigger_args: dict[str, Any] = field(default_factory=dict)
     session_id: str = "cron"
     output_channel: str | None = None
+    script: str | None = None
 
 
 _RUNTIME: CronScheduler | None = None
@@ -103,9 +108,11 @@ class CronScheduler:
         files: list[FileEvent] = []
         had_error = False
 
-        async for event in self.service.run(
-            job.session_id, job.prompt, approval_mode="auto"
-        ):
+        prompt = job.prompt
+        if job.script:
+            prompt = await self._run_pre_script(job.script, prompt)
+
+        async for event in self.service.run(job.session_id, prompt, approval_mode="auto"):
             if isinstance(event, DoneEvent):
                 final_text = event.final_text
             elif isinstance(event, FileEvent):
@@ -131,10 +138,31 @@ class CronScheduler:
 
         for file in files:
             await sink.send_file(file.path, file.caption)
+        if final_text and final_text.strip().upper() in SILENT_REPLIES:
+            return
         if final_text:
             await sink.send(final_text)
         elif not files:
             await sink.send("(no output)")
+
+    async def _run_pre_script(self, script: str, prompt: str) -> str:
+        """Run the job's data-collection script in the sandbox, feed output to the prompt.
+
+        Deterministic collection happens without LLM turns; the agent only
+        interprets the result. Failures are reported to the model, not hidden.
+        """
+        sandbox = self.service.config.sandbox
+        runner = BwrapRunner(sandbox)
+        result = await runner.run(
+            script,
+            timeout_seconds=sandbox.timeout_seconds,
+            workspace=Path(self.service.config.agent.workspace),
+        )
+        limit = sandbox.max_output_bytes
+        block = f"[pre-run script exit_code={result.exit_code}]\n{clip_text(result.stdout, limit)}"
+        if result.stderr:
+            block += f"\n[pre-run script stderr]\n{clip_text(result.stderr, limit)}"
+        return f"{prompt}\n\n{block}"
 
     def _require(self) -> AsyncIOScheduler:
         if self._scheduler is None:

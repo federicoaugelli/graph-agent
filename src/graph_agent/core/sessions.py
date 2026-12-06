@@ -22,8 +22,10 @@ class SessionManager:
     """Owns the single shared LangGraph thread used by every transport.
 
     All channels (CLI, Telegram, HTTP, realtime, voice) talk to the same brain
-    session: thread id = "{key}:{generation}". A reset bumps the generation and
-    purges the previous thread's checkpoints; an idle TTL resets it automatically.
+    session: thread id = "{key}:{generation}". An explicit reset bumps the
+    generation and purges the previous thread's checkpoints; an idle TTL reset
+    bumps the generation but keeps the old thread archived. Transports call
+    ``touch`` while a run produces events so long active runs never expire.
     """
 
     def __init__(
@@ -41,7 +43,7 @@ class SessionManager:
         now = self._clock()
         session = self._session
         if session is not None and self._expired(session, now):
-            return await self.reset()
+            return await self.reset(purge=False)
         if session is None:
             session = _Session(generation=1, last_seen=now)
             self._session = session
@@ -49,13 +51,20 @@ class SessionManager:
             session.last_seen = now
         return self._thread(session.generation)
 
-    async def reset(self) -> str:
+    def touch(self) -> None:
+        """Refresh the idle clock while a run is active (call per event)."""
+        if self._session is not None:
+            self._session.last_seen = self._clock()
+
+    async def reset(self, *, purge: bool = True) -> str:
         previous = self._session
         if previous is None:
             generation = 1
-            await self.store.delete_thread(self._thread(generation))
+            if purge:
+                await self.store.delete_thread(self._thread(generation))
         else:
-            await self.store.delete_thread(self._thread(previous.generation))
+            if purge:
+                await self.store.delete_thread(self._thread(previous.generation))
             generation = previous.generation + 1
         self._session = _Session(generation=generation, last_seen=self._clock())
         return self._thread(generation)
