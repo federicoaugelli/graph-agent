@@ -145,6 +145,41 @@ async def test_jobs_persist_across_restart(
         await restarted.shutdown()
 
 
+async def test_restart_upgrades_jobs_stored_without_script(
+    jobstore_db: Path, scheduler_config: SchedulerConfig
+) -> None:
+    sched, _ = make_scheduler(scheduler_config)
+    await sched.start()
+    legacy = interval_job(job_id="legacy")
+    legacy.output_channel = "test"
+    del legacy.script
+    await sched.add_job(legacy)
+    await sched.shutdown()
+
+    restarted, _ = make_scheduler(scheduler_config)
+    await restarted.start()
+    sink = FakeSink()
+    restarted.register_sink("test", sink)
+    try:
+        [spec] = await restarted.list_jobs()
+        assert spec.script is None
+        await restarted.run_once("legacy")
+        assert sink.sent == ["cron done"]
+    finally:
+        await restarted.shutdown()
+
+
+def test_current_spec_fills_fields_missing_from_old_pickles() -> None:
+    legacy = interval_job(job_id="vecchio")
+    del legacy.script
+
+    current = cron_module._current_spec(legacy)
+
+    assert current.script is None
+    assert current.job_id == "vecchio"
+    assert current.trigger_args == {"seconds": 3600}
+
+
 async def test_run_once_executes_prompt_and_sends_output(scheduler_config: SchedulerConfig) -> None:
     sched, service = make_scheduler(scheduler_config)
     await sched.start()

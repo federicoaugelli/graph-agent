@@ -73,6 +73,21 @@ class CronScheduler:
         scheduler.start()
         self._scheduler = scheduler
         _RUNTIME = self
+        self._upgrade_stored_jobs()
+
+    def _upgrade_stored_jobs(self) -> None:
+        """Rewrite specs restored from an older release into the current shape.
+
+        APScheduler persists job arguments as pickles, so a ``JobSpec`` stored
+        before a field existed comes back without it. Rebuilding and saving the
+        spec here keeps old jobstores usable across releases.
+        """
+        scheduler = self._require()
+        for job in scheduler.get_jobs():
+            args = job.args or ()
+            if not args or not isinstance(args[0], JobSpec):
+                continue
+            scheduler.modify_job(job.id, args=[_current_spec(args[0])])
 
     async def shutdown(self) -> None:
         global _RUNTIME
@@ -168,6 +183,19 @@ class CronScheduler:
         if self._scheduler is None:
             raise RuntimeError("scheduler not started")
         return self._scheduler
+
+
+def _current_spec(spec: JobSpec) -> JobSpec:
+    """Rebuild a spec with every field the current JobSpec declares."""
+    return JobSpec(
+        job_id=spec.job_id,
+        prompt=spec.prompt,
+        trigger=spec.trigger,
+        trigger_args=dict(spec.trigger_args),
+        session_id=spec.session_id,
+        output_channel=spec.output_channel,
+        script=getattr(spec, "script", None),
+    )
 
 
 def _build_trigger(job: JobSpec) -> Any:
