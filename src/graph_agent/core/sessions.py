@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ SHARED_SESSION_KEY = "shared"
 
 class ThreadStore(Protocol):
     async def delete_thread(self, thread_id: str) -> None: ...
+    async def thread_generations(self, key: str) -> tuple[int, int, float] | None: ...
+    async def start_thread(self, thread_id: str) -> None: ...
 
 
 @dataclass(slots=True)
@@ -38,18 +41,29 @@ class SessionManager:
         self.ttl_seconds = ttl_minutes * 60 if ttl_minutes else None
         self._clock = clock
         self._session: _Session | None = None
+        self._highest = 0
+        self._lock = asyncio.Lock()
+
+    async def _restore(self) -> None:
+        if self._session is not None:
+            return
+        saved = await self.store.thread_generations(SHARED_SESSION_KEY)
+        if saved is not None:
+            generation, self._highest, seen = saved
+            age = max(0.0, time.time() - seen)
+            self._session = _Session(generation, self._clock() - age)
 
     async def thread_id(self) -> str:
-        now = self._clock()
-        session = self._session
-        if session is not None and self._expired(session, now):
-            return await self.reset(purge=False)
-        if session is None:
-            session = _Session(generation=1, last_seen=now)
-            self._session = session
-        else:
-            session.last_seen = now
-        return self._thread(session.generation)
+        async with self._lock:
+            await self._restore()
+            now = self._clock()
+            if self._session is None:
+                self._highest = 1
+                self._session = _Session(1, now)
+            elif self._expired(self._session, now):
+                return await self._reset(purge=False)
+            self._session.last_seen = now
+            return self._thread(self._session.generation)
 
     def touch(self) -> None:
         """Refresh the idle clock while a run is active (call per event)."""
@@ -57,15 +71,17 @@ class SessionManager:
             self._session.last_seen = self._clock()
 
     async def reset(self, *, purge: bool = True) -> str:
-        previous = self._session
-        if previous is None:
-            generation = 1
-            if purge:
-                await self.store.delete_thread(self._thread(generation))
-        else:
-            if purge:
-                await self.store.delete_thread(self._thread(previous.generation))
-            generation = previous.generation + 1
+        async with self._lock:
+            await self._restore()
+            return await self._reset(purge=purge)
+
+    async def _reset(self, *, purge: bool) -> str:
+        generation = self._highest + 1
+        if purge:
+            previous = self._session.generation if self._session else generation
+            await self.store.delete_thread(self._thread(previous))
+        await self.store.start_thread(self._thread(generation))
+        self._highest = generation
         self._session = _Session(generation=generation, last_seen=self._clock())
         return self._thread(generation)
 

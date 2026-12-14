@@ -62,6 +62,9 @@ class CronScheduler:
     def register_sink(self, name: str, sink: ChannelSink) -> None:
         self._sinks[name] = sink
 
+    def has_sink(self, channel: str) -> bool:
+        return channel in self._sinks
+
     async def start(self) -> None:
         global _RUNTIME
         db_path = Path(self.config.jobstore_db)

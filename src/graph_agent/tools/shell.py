@@ -34,15 +34,45 @@ class SandboxRunner(Protocol):
 class BwrapRunner:
     """Run commands jailed by bubblewrap: no daemon, no images, user namespaces."""
 
-    def __init__(self, config: SandboxConfig, registry: ProcessRegistry | None = None) -> None:
+    def __init__(
+        self,
+        config: SandboxConfig,
+        registry: ProcessRegistry | None = None,
+        *,
+        program_dir: Path | None = None,
+    ) -> None:
         self.config = config
         self._registry = registry
+        self._program_dir = program_dir
 
     def _build_argv(self, command: str, workspace: Path) -> list[str]:
-        ws = str(Path(workspace).resolve())
+        workspace = workspace.resolve()
+        ws = str(workspace)
         argv = ["bwrap", "--unshare-all"]
         if self.config.network:
             argv += ["--share-net"]
+        if self.config.workspace_only:
+            if self.config.writable_binds or workspace == Path("/"):
+                raise ValueError("Workspace-only sandbox requires a dedicated workspace")
+            paths = [
+                "/usr/bin",
+                "/usr/lib",
+                "/usr/lib64",
+                "/bin",
+                "/lib",
+                "/lib64",
+                "/etc/ld.so.cache",
+                "/etc/ssl/certs",
+                "/usr/share/zoneinfo",
+            ]
+            if self.config.network:
+                paths.extend(["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"])
+            for system_path in paths:
+                argv += ["--ro-bind-try", system_path, system_path]
+        else:
+            argv += ["--ro-bind", "/", "/"]
+        if self._program_dir:
+            argv += ["--ro-bind", str(self._program_dir), "/program"]
         argv += [
             "--unshare-user",
             "--disable-userns",
@@ -51,13 +81,12 @@ class BwrapRunner:
             "--clearenv",
             "--setenv",
             "HOME",
-            ws,
+            "/tmp" if self._program_dir else ws,
             "--setenv",
             "PATH",
-            f"{ws}/.local/bin:/usr/local/bin:/usr/bin:/bin",
-            "--ro-bind",
-            "/",
-            "/",
+            "/usr/bin:/bin"
+            if self._program_dir
+            else f"{ws}/.local/bin:/usr/local/bin:/usr/bin:/bin",
             "--proc",
             "/proc",
             "--dev",
@@ -72,8 +101,13 @@ class BwrapRunner:
             source = Path(host).resolve()
             source.mkdir(parents=True, exist_ok=True)
             argv += ["--bind", str(source), str(guest)]
-        for path in self.config.mask_paths:
+        masks = self.config.mask_paths
+        if self.config.workspace_only and (workspace / ".graph-agent").exists():
+            masks = [*masks, workspace / ".graph-agent"]
+        for path in masks:
             resolved = Path(path).resolve()
+            if self.config.workspace_only and not resolved.is_relative_to(workspace):
+                continue
             if resolved.is_dir():
                 argv += ["--tmpfs", str(resolved)]
             else:

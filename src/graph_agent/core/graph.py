@@ -17,10 +17,17 @@ from langgraph.types import Command, interrupt
 
 from graph_agent.config import AppConfig
 from graph_agent.core.compaction import compact
-from graph_agent.core.messages import INTERRUPTED_TOOL_RESULT, repair_tool_call_pairs
+from graph_agent.core.messages import INTERRUPTED_TOOL_RESULT, messages_for_model
 from graph_agent.core.metrics import current_metrics, measure_llm_call
 from graph_agent.core.state import AgentState, resolve_approval_mode
-from graph_agent.events import ErrorEvent, FileEvent, TokenEvent, ToolCallEvent, ToolResultEvent
+from graph_agent.events import (
+    CompactionEvent,
+    ErrorEvent,
+    FileEvent,
+    TokenEvent,
+    ToolCallEvent,
+    ToolResultEvent,
+)
 from graph_agent.models.llm import LLMBackend
 from graph_agent.tools.base import ToolContext, ToolRegistry
 from graph_agent.tools.output import SPILL_DIRNAME, clip_text
@@ -76,6 +83,7 @@ def build_agent_graph(
         )
         if replacement is None:
             return {}
+        get_stream_writer()({"event": CompactionEvent()})
         return {"messages": replacement}
 
     async def agent_node(state: AgentState) -> dict[str, object]:
@@ -86,7 +94,7 @@ def build_agent_graph(
         prompt_tokens: int | None = None
         completion_tokens: int | None = None
 
-        messages = repair_tool_call_pairs(list(state["messages"]))
+        messages = messages_for_model(list(state["messages"]))
 
         system_prompt = state.get("system_prompt")
         if system_prompt:
@@ -284,6 +292,22 @@ def build_agent_graph(
                 )
             }
         )
+        images: list[dict[str, Any]] = []
+        if isinstance(result, list):
+            images = [
+                part
+                for part in result
+                if isinstance(part, dict) and part.get("type") == "image_url"
+            ]
+            if images:
+                result = (
+                    "\n".join(
+                        str(part.get("text", ""))
+                        for part in result
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    )
+                    or "The tool returned an image."
+                )
         content = _tool_message_content(result, output_limit, workspace)
         used = int(state.get("iterations", 0))
         if (
@@ -297,7 +321,8 @@ def build_agent_graph(
                 f"\n\n[iteration budget: {used}/{resolved_max_iterations} used. Checkpoint "
                 "durable progress to workspace files now, then continue toward the deliverable.]"
             )
-        return ToolMessage(content=content, tool_call_id=call_id)
+        artifact = {"images": images} if images else None
+        return ToolMessage(content=content, tool_call_id=call_id, artifact=artifact)
 
     async def limit_node(state: AgentState) -> dict[str, object]:
         """Land gracefully at the iteration cap: one toolless wrap-up call.
@@ -317,7 +342,7 @@ def build_agent_graph(
                     )
                 )
 
-        history = repair_tool_call_pairs(list(state["messages"])) + outputs
+        history = messages_for_model([*state["messages"], *outputs])
         system_prompt = state.get("system_prompt")
         if system_prompt:
             history = [SystemMessage(content=system_prompt), *history]

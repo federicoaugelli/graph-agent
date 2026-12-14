@@ -56,6 +56,11 @@ class ErrorEvent:
 
 
 @dataclass(slots=True)
+class CompactionEvent:
+    event_id: str = field(default_factory=_new_id)
+
+
+@dataclass(slots=True)
 class MetricsEvent:
     iterations: int
     llm_calls: int
@@ -65,6 +70,7 @@ class MetricsEvent:
     total_duration_ms: int
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    context_tokens: int | None = None
     event_id: str = field(default_factory=_new_id)
 
 
@@ -88,6 +94,7 @@ Event = (
     | ApprovalRequestEvent
     | FileEvent
     | ErrorEvent
+    | CompactionEvent
     | MetricsEvent
     | DoneEvent
     | CancelledEvent

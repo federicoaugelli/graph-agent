@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+from pathlib import Path
 
 from graph_agent.config import AppConfig, load_config
-from graph_agent.core.service import AgentService
 from graph_agent.logging import setup_logging
 
 
 async def _cmd_cli(config: AppConfig) -> None:
+    from graph_agent.core.service import AgentService
     from graph_agent.core.sessions import SessionManager
     from graph_agent.transports.cli import run_cli
 
@@ -24,9 +26,14 @@ async def _cmd_cli(config: AppConfig) -> None:
 async def _cmd_serve(config: AppConfig) -> None:
     import uvicorn
 
+    from graph_agent.core.service import AgentService
     from graph_agent.core.sessions import SessionManager
     from graph_agent.transports.http.app import create_app
 
+    acp_socket = os.environ.get("GRAPH_AGENT_ACP_SOCKET")
+    socket_path = Path(acp_socket) if acp_socket else config.channels.acp_socket
+    if socket_path:
+        config.sandbox.mask_paths.append(socket_path.parent)
     service = AgentService(config)
     await service.setup()
     sessions = SessionManager(service, ttl_minutes=config.agent.session_ttl_minutes)
@@ -119,7 +126,10 @@ async def _cmd_serve(config: AppConfig) -> None:
             scheduler.register_sink("voice", VoiceSink(voice_outbound, config.channels.voice))
 
     try:
-        await asyncio.gather(*tasks)
+        from graph_agent.transports.acp.runtime import personal_listener
+
+        async with personal_listener(service, socket_path):
+            await asyncio.gather(*tasks)
     finally:
         if scheduler is not None:
             await scheduler.shutdown()
@@ -139,6 +149,8 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("cli", help="interactive terminal REPL")
     sub.add_parser("serve", help="start server transports (HTTP, Telegram, ...)")
+    acp = sub.add_parser("acp", help="serve Agent Client Protocol over stdio")
+    acp.add_argument("--peer", help="trusted executable connecting to the personal ACP socket")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -146,6 +158,10 @@ def main() -> None:
 
     if args.command == "cli":
         asyncio.run(_cmd_cli(config))
+    elif args.command == "acp":
+        from graph_agent.transports.acp.runtime import run_stdio
+
+        asyncio.run(run_stdio(config, args.peer))
     elif args.command == "serve":
         asyncio.run(_cmd_serve(config))
 

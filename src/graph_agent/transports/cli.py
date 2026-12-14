@@ -3,9 +3,8 @@ from __future__ import annotations
 import asyncio
 import sys
 from collections.abc import AsyncIterator
+from typing import TYPE_CHECKING
 
-from graph_agent.core.service import AgentService
-from graph_agent.core.sessions import SessionManager
 from graph_agent.events import (
     ApprovalRequestEvent,
     CancelledEvent,
@@ -17,6 +16,10 @@ from graph_agent.events import (
     ToolCallEvent,
     ToolResultEvent,
 )
+
+if TYPE_CHECKING:
+    from graph_agent.core.service import AgentService
+    from graph_agent.core.sessions import SessionManager
 
 NEW_COMMAND = "/new"
 

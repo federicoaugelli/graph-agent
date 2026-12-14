@@ -43,6 +43,8 @@ def resolve_within(root: Path, raw: str) -> Path:
     resolved = (base / raw).resolve()
     if not resolved.is_relative_to(base):
         raise ValueError(f"path outside workspace: {raw}")
+    if resolved.is_relative_to(base / ".graph-agent"):
+        raise ValueError("Agent state is private")
     return resolved
 
 

@@ -14,6 +14,8 @@ class ModelConfig(BaseModel):
     api_key_env: str | None = None
     temperature: float = 0.2
     max_tokens: int = 4096
+    timeout_seconds: float = Field(default=65, gt=0)
+    max_retries: int = Field(default=0, ge=0)
     extra: dict[str, object] = Field(default_factory=dict)
 
 
@@ -36,6 +38,17 @@ class AgentConfig(BaseModel):
     max_tool_output_chars: int = 20_000
     repeat_tool_call_limit: int = 3
     budget_notice_ratio: float = 0.8
+    checkpoint_durability: Literal["async", "sync", "exit"] = "async"
+
+
+class ACPConfig(BaseModel):
+    models: list[str] = Field(default_factory=list)
+    routine_tools: dict[str, list[str]] = Field(default_factory=dict)
+    context_token_limit: int = Field(default=64_000, gt=0)
+    compaction_threshold: int = Field(default=48_000, gt=0)
+    compaction_keep_messages: int = Field(default=12, gt=0)
+    tool_schema_budget_chars: int = Field(default=12_000, ge=0)
+    max_tool_output_chars: int = Field(default=6_000, gt=0)
 
 
 class MemoryConfig(BaseModel):
@@ -49,6 +62,7 @@ class SkillsConfig(BaseModel):
 
 
 class SandboxConfig(BaseModel):
+    workspace_only: bool = False
     timeout_seconds: int = 120
     max_output_bytes: int = 200_000
     process_buffer_bytes: int = 1_000_000
@@ -101,6 +115,7 @@ class VoiceChannelConfig(BaseModel):
 
 
 class ChannelsConfig(BaseModel):
+    acp_socket: Path | None = None
     http: HttpChannelConfig = Field(default_factory=HttpChannelConfig)
     telegram: TelegramChannelConfig = Field(default_factory=TelegramChannelConfig)
     realtime: RealtimeChannelConfig = Field(default_factory=RealtimeChannelConfig)
@@ -194,7 +209,20 @@ class CodeExecutionConfig(BaseModel):
     approval_required: bool = True
 
 
+class ProgramConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workspace: Path
+    directory: Path
+    script: Path
+    description: str
+    arguments: list[str] = Field(default_factory=list)
+    network: bool = False
+    accept_items: bool = False
+    timeout_seconds: int = Field(default=90, gt=0, le=300)
+
+
 class ToolsConfig(BaseModel):
+    programs: dict[str, ProgramConfig] = Field(default_factory=dict)
     filesystem: FilesystemToolConfig = Field(default_factory=FilesystemToolConfig)
     shell: ShellToolConfig = Field(default_factory=ShellToolConfig)
     web_search: WebSearchToolConfig = Field(default_factory=WebSearchToolConfig)
@@ -211,6 +239,7 @@ class LoggingConfig(BaseModel):
 
 class AppConfig(BaseModel):
     models: ModelsConfig
+    acp: ACPConfig = Field(default_factory=ACPConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)

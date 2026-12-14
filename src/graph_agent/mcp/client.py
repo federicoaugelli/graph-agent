@@ -21,21 +21,40 @@ class MCPTool:
     description: str
     parameters: dict[str, Any]
     session: ClientSession
+    preserve_images: bool = False
+    exposed_name: str | None = None
 
     @property
     def spec(self) -> ToolSpec:
         return ToolSpec(
-            name=f"mcp_{self.server}_{self.tool_name}",
+            name=self.exposed_name or f"mcp_{self.server}_{self.tool_name}",
             description=self.description,
             parameters=self.parameters,
             requires_approval=False,
         )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> Any:
-        result = await self.session.call_tool(self.tool_name, args)
+        if self.preserve_images:
+            result = await self.session.call_tool(
+                self.tool_name,
+                args,
+                read_timeout_seconds=300.0,
+                progress_callback=_received_progress,
+            )
+        else:
+            result = await self.session.call_tool(self.tool_name, args)
         text = _format_result(result)
         if result.is_error:
             raise RuntimeError(text or f"mcp tool error: {self.tool_name}")
+        if self.preserve_images and any(isinstance(b, types.ImageContent) for b in result.content):
+            parts: list[dict[str, Any]] = []
+            for block in result.content:
+                if isinstance(block, types.ImageContent):
+                    url = f"data:{block.mime_type};base64,{block.data}"
+                    parts.append({"type": "image_url", "image_url": {"url": url}})
+                elif isinstance(block, types.TextContent):
+                    parts.append({"type": "text", "text": block.text})
+            return parts
         return text
 
 
@@ -120,3 +139,7 @@ def _format_result(result: types.CallToolResult) -> str:
     if not text and result.structured_content is not None:
         return json.dumps(result.structured_content, ensure_ascii=False, default=str)
     return text
+
+
+async def _received_progress(progress: float, total: float | None, message: str | None) -> None:
+    """Opt in to progress-aware MCP calls."""

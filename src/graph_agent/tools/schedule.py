@@ -64,7 +64,10 @@ class ScheduleTool:
                     },
                     "crontab": {
                         "type": "string",
-                        "description": "For trigger 'cron': crontab expression, e.g. '0 9 * * *'.",
+                        "description": (
+                            "UTC crontab, e.g. '0 9 * * mon'. Use named weekdays "
+                            "(mon through sun) because APScheduler numbers Monday as 0."
+                        ),
                     },
                     "output_channel": {
                         "type": "string",
@@ -84,7 +87,7 @@ class ScheduleTool:
                 },
                 "required": ["action"],
             },
-            requires_approval=False,
+            requires_approval=True,
         )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -107,13 +110,16 @@ class ScheduleTool:
         job_id = args.get("job_id") or f"job-{uuid4().hex[:8]}"
         trigger = args.get("trigger") or DEFAULT_TRIGGER
         trigger_args = _trigger_args(trigger, args)
+        channel = args.get("output_channel") or DEFAULT_OUTPUT_CHANNEL
+        if not self.scheduler.has_sink(channel):
+            raise ValueError(f"Unavailable scheduler output channel: {channel}")
         job = JobSpec(
             job_id=job_id,
             prompt=prompt,
             trigger=trigger,
             trigger_args=trigger_args,
             session_id=args.get("session_id") or f"cron:{job_id}",
-            output_channel=args.get("output_channel") or DEFAULT_OUTPUT_CHANNEL,
+            output_channel=channel,
             script=args.get("script") or None,
         )
         await self.scheduler.add_job(job)

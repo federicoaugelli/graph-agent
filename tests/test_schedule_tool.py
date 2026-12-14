@@ -14,6 +14,9 @@ from graph_agent.tools.schedule import ScheduleTool
 
 
 class FakeScheduler:
+    def has_sink(self, channel: str) -> bool:
+        return channel == "telegram"
+
     def __init__(self) -> None:
         self.added: list[JobSpec] = []
         self.removed: list[str] = []
@@ -198,7 +201,18 @@ async def test_tool_spec_exposes_schedule_action(tool: ScheduleTool) -> None:
     spec = tool.spec
     assert spec.name == "schedule"
     assert "schedule" in spec.parameters["properties"]["action"]["enum"]
-    assert spec.requires_approval is False
+    assert spec.requires_approval is True
+
+
+async def test_unknown_delivery_channel_is_rejected_before_saving(
+    tool: ScheduleTool, fake_scheduler: FakeScheduler, ctx: ToolContext
+) -> None:
+    with pytest.raises(ValueError, match="acp"):
+        await tool.execute(
+            {"action": "schedule", "prompt": "hello", "output_channel": "acp", "delay_seconds": 30},
+            ctx,
+        )
+    assert not fake_scheduler.added
 
 
 async def test_tool_with_real_scheduler_roundtrip(tmp_path: Path, ctx: ToolContext) -> None:

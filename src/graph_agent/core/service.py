@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -11,6 +12,7 @@ import aiosqlite
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, START
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
@@ -23,6 +25,7 @@ from graph_agent.core.state import AgentState, ApprovalMode
 from graph_agent.events import (
     ApprovalRequestEvent,
     CancelledEvent,
+    CompactionEvent,
     DoneEvent,
     ErrorEvent,
     Event,
@@ -45,11 +48,15 @@ from graph_agent.tools import (
     WebFetchTool,
     WebSearchTool,
 )
+from graph_agent.tools.base import Tool
+from graph_agent.tools.discovery import SessionRegistry
 from graph_agent.tools.process import ProcessRegistry, ProcessTool
+from graph_agent.tools.program import ProgramTool
 from graph_agent.tools.shell import ShellTool
 
 _EVENT_TYPES = (
     ApprovalRequestEvent,
+    CompactionEvent,
     DoneEvent,
     ErrorEvent,
     FileEvent,
@@ -76,6 +83,7 @@ class AgentService:
         self._registry: ToolRegistry | None = None
         self._profile_graphs: dict[str, CompiledStateGraph] = {}
         self._profile_backends: dict[str, LLMBackend] = {}
+        self._model_backends: dict[str, LLMBackend] = {}
         self._checkpointer: AsyncSqliteSaver | None = None
         self._db_conn: aiosqlite.Connection | None = None
         self._memory: MemoryStore | None = None
@@ -154,6 +162,10 @@ class AgentService:
             registry.register(
                 ExecuteCodeTool(self.config.tools.execute_code, self.config.sandbox, registry)
             )
+
+        for name, program in self.config.tools.programs.items():
+            if program.workspace == workspace.resolve():
+                registry.register(ProgramTool(name, program))
 
         if self.config.mcp.servers:
             self._mcp = MCPClientManager(self.config.mcp.servers)
@@ -235,9 +247,38 @@ class AgentService:
         self._backend = None
         self._profile_graphs.clear()
         self._profile_backends.clear()
+        self._model_backends.clear()
         self._memory = None
         self._skills = None
         self._default_system_prompt = None
+
+    def _backend_for_model(self, model: str | None) -> LLMBackend:
+        if self._backend is None:
+            raise RuntimeError("service not initialized")
+        brain = self.config.models.brain
+        if not model or model == brain.model:
+            return self._backend
+        if model not in self._model_backends:
+            self._model_backends[model] = OpenAICompatBackend(
+                brain.model_copy(update={"model": model})
+            )
+        return self._model_backends[model]
+
+    def graph_with_tools(
+        self,
+        tools: list[Tool],
+        *,
+        model: str | None = None,
+        schema_budget: int = 0,
+        allowed_tools: list[str] | None = None,
+    ) -> CompiledStateGraph | None:
+        backend = self._backend_for_model(model)
+        if backend is self._backend and not tools and allowed_tools is None:
+            return None
+        registry: ToolRegistry = SessionRegistry(self.registry, tools, schema_budget=schema_budget)
+        if allowed_tools is not None:
+            registry = registry.subset([n for n in registry.names() if n in allowed_tools])
+        return build_agent_graph(backend, registry, self.config, checkpointer=self._checkpointer)
 
     async def run(
         self,
@@ -246,7 +287,8 @@ class AgentService:
         *,
         approval_mode: ApprovalMode | None = None,
         system_prompt: str | None = None,
-    ) -> AsyncIterator[Event]:
+        graph: CompiledStateGraph | None = None,
+    ) -> AsyncGenerator[Event, None]:
         await self._require_graph()
 
         input_state: AgentState = {
@@ -264,7 +306,7 @@ class AgentService:
         if prompt is not None:
             input_state["system_prompt"] = prompt
 
-        async for event in self._guard_stream(input_state, session_id):
+        async for event in self._guard_stream(input_state, session_id, graph=graph):
             yield event
 
     async def run_subagent(
@@ -337,31 +379,28 @@ class AgentService:
 
     async def context_stats(self, session_id: str) -> tuple[int, int]:
         """Return (message_count, approximate_tokens) for a session's context."""
-        messages = await self._thread_messages(session_id)
+        messages = await self.thread_messages(session_id)
         return len(messages), estimate_context_tokens(messages)
 
-    async def compact_session(self, session_id: str) -> bool:
+    async def compact_session(self, session_id: str, *, model: str | None = None) -> bool:
         """Force an immediate compaction of a session. Returns False if nothing to do."""
         graph = await self._require_graph()
-        backend = self._backend
-        if backend is None:
-            raise RuntimeError("service not initialized")
-
-        messages = await self._thread_messages(session_id)
+        backend = self._backend_for_model(model)
+        messages = await self.thread_messages(session_id)
         replacement = await compact(
             backend,
             messages,
-            token_limit=1,
+            token_limit=None,
             keep=self.config.agent.compaction_keep_messages,
         )
         if replacement is None:
             return False
 
         config: RunnableConfig = {"configurable": {"thread_id": session_id}}
-        await graph.aupdate_state(config, {"messages": replacement})
+        await graph.aupdate_state(config, {"messages": replacement}, as_node="agent")
         return True
 
-    async def _thread_messages(self, session_id: str) -> list[BaseMessage]:
+    async def thread_messages(self, session_id: str) -> list[BaseMessage]:
         graph = await self._require_graph()
         config: RunnableConfig = {"configurable": {"thread_id": session_id}}
         snapshot = await graph.aget_state(config)
@@ -381,9 +420,39 @@ class AgentService:
         if self._checkpointer is not None:
             await self._checkpointer.adelete_thread(thread_id)
 
+    async def thread_generations(self, key: str) -> tuple[int, int, float] | None:
+        """Return the latest generation, highest number and last checkpoint time."""
+        if self._db_conn is None:
+            return None
+        graph = await self._require_graph()
+        async with self._db_conn.execute(
+            "SELECT thread_id FROM checkpoints WHERE checkpoint_ns = '' AND thread_id GLOB ? "
+            "GROUP BY thread_id ORDER BY max(checkpoint_id) DESC",
+            (f"{key}:[0-9]*",),
+        ) as cursor:
+            suffixes = [row[0].removeprefix(f"{key}:") for row in await cursor.fetchall()]
+        numbers = [int(s) for s in suffixes if s.isdecimal()]
+        if not numbers:
+            return None
+        latest = numbers[0]
+        snapshot = await graph.aget_state({"configurable": {"thread_id": f"{key}:{latest}"}})
+        seen = datetime.fromisoformat(snapshot.created_at).timestamp() if snapshot.created_at else 0
+        return latest, max(numbers), seen
+
+    async def start_thread(self, thread_id: str) -> None:
+        graph = await self._require_graph()
+        await graph.aupdate_state(
+            {"configurable": {"thread_id": thread_id}}, {"session_id": thread_id}, as_node=START
+        )
+
     async def resume(
-        self, session_id: str, approval_id: str, approved: bool
-    ) -> AsyncIterator[Event]:
+        self,
+        session_id: str,
+        approval_id: str,
+        approved: bool,
+        *,
+        graph: CompiledStateGraph | None = None,
+    ) -> AsyncGenerator[Event, None]:
         await self._require_graph()
 
         command: Command[Any] = Command(
@@ -393,8 +462,17 @@ class AgentService:
             }
         )
 
-        async for event in self._guard_stream(command, session_id):
+        async for event in self._guard_stream(command, session_id, graph=graph):
             yield event
+
+    async def clear_pending_turn(
+        self, session_id: str, *, graph: CompiledStateGraph | None = None
+    ) -> None:
+        graph = graph or await self._require_graph()
+        config: RunnableConfig = {"configurable": {"thread_id": session_id}}
+        snapshot = await graph.aget_state(config)
+        if snapshot.interrupts:
+            await graph.aupdate_state(config, None, as_node=END)
 
     async def pending_approval(self, session_id: str) -> ApprovalRequestEvent | None:
         """Return the approval event currently blocking a session, if any.
@@ -479,7 +557,12 @@ class AgentService:
         metrics, metrics_token = start_run_metrics()
         stream = cast(
             "AsyncGenerator[Any, None]",
-            graph.astream(graph_input, config=config, stream_mode="custom"),
+            graph.astream(
+                graph_input,
+                config=config,
+                stream_mode="custom",
+                durability=self.config.agent.checkpoint_durability,
+            ),
         )
 
         try:
@@ -559,7 +642,11 @@ def _approval_event(item: Any) -> ApprovalRequestEvent:
 
 def _metrics_event(metrics: RunMetrics, values: Any, *, total_ms: int) -> MetricsEvent:
     iterations = 0
+    context_tokens = None
     if isinstance(values, dict):
+        history = values.get("messages")
+        if history and isinstance(history[-1], AIMessage) and history[-1].usage_metadata:
+            context_tokens = history[-1].usage_metadata["total_tokens"]
         value = values.get("iterations")
         if isinstance(value, int):
             iterations = value
@@ -572,6 +659,7 @@ def _metrics_event(metrics: RunMetrics, values: Any, *, total_ms: int) -> Metric
         total_duration_ms=total_ms,
         prompt_tokens=metrics.prompt_tokens,
         completion_tokens=metrics.completion_tokens,
+        context_tokens=context_tokens,
     )
 
 

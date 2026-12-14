@@ -3,6 +3,7 @@ from __future__ import annotations
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
+    HumanMessage,
     RemoveMessage,
     SystemMessage,
     ToolMessage,
@@ -10,7 +11,7 @@ from langchain_core.messages import (
 from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
-from graph_agent.core.messages import repair_tool_call_pairs
+from graph_agent.core.messages import is_context_message, messages_for_model, repair_tool_call_pairs
 from graph_agent.core.metrics import measure_llm_call
 from graph_agent.models.llm import LLMBackend
 
@@ -62,33 +63,54 @@ async def compact(
     backend: LLMBackend,
     messages: list[BaseMessage],
     *,
-    token_limit: int,
+    token_limit: int | None,
     keep: int,
 ) -> list[BaseMessage] | None:
-    """Summarize the oldest messages once the context exceeds ``token_limit``.
+    """Summarize the oldest messages once the context reaches ``token_limit``.
 
-    Older messages are replaced by a single summary (produced by the same model)
-    while the last ``keep`` messages are kept verbatim. The split never lands on a
-    ``ToolMessage`` so tool calls stay paired with their results. Returns None when
-    there is nothing to compact.
+    Manual requests (None) always preserve the recent messages. Automatic
+    compaction can also shorten a few oversized turns, keeping the current
+    request intact. Never split a tool call from its results.
     """
     messages = repair_tool_call_pairs(messages)
-    if token_limit <= 0 or estimate_context_tokens(messages) <= token_limit:
+    if token_limit is not None and (
+        token_limit <= 0 or estimate_context_tokens(messages) < token_limit
+    ):
         return None
 
+    context = [m for m in messages if is_context_message(m)]
+    messages = [m for m in messages if not is_context_message(m)]
     split = len(messages) - max(keep, 0)
+    if split <= 0 and token_limit is not None:
+        split = next(
+            (i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage)),
+            0,
+        )
     while 0 < split < len(messages) and isinstance(messages[split], ToolMessage):
         split -= 1
     if split <= 0:
         return None
 
     old, recent = messages[:split], messages[split:]
+    if (
+        len(old) == 1
+        and isinstance(old[0], SystemMessage)
+        and old[0].text.startswith(SUMMARY_PREFIX)
+    ):
+        return None
     with measure_llm_call() as metrics:
-        response = await backend.acomplete([SystemMessage(content=SUMMARY_INSTRUCTIONS), *old])
+        response = await backend.acomplete(
+            [SystemMessage(content=SUMMARY_INSTRUCTIONS), *messages_for_model(old)]
+        )
         if metrics is not None:
             metrics.record_usage(response)
     text = response.delta_text.strip()
     if not text:
         return None
     summary = SystemMessage(content=f"{SUMMARY_PREFIX}{text}")
-    return [RemoveMessage(id=REMOVE_ALL_MESSAGES), summary, *_invalidate_usage_anchors(recent)]
+    return [
+        RemoveMessage(id=REMOVE_ALL_MESSAGES),
+        summary,
+        *context,
+        *_invalidate_usage_anchors(recent),
+    ]

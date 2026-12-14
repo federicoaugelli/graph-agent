@@ -1,11 +1,22 @@
 from __future__ import annotations
 
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from typing import Any
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
 INTERRUPTED_TOOL_RESULT = (
     "Tool call was not executed: the previous run was interrupted before producing a "
     "result. Treat this as a failure and do not assume the action happened."
 )
+
+
+def context_message(key: str, text: str) -> HumanMessage:
+    """Let LangGraph's add_messages replace a context snapshot without elevating its role."""
+    return HumanMessage(content=text, id=f"context:{key}")
+
+
+def is_context_message(message: BaseMessage) -> bool:
+    return isinstance(message, HumanMessage) and (message.id or "").startswith("context:")
 
 
 def repair_tool_call_pairs(messages: list[BaseMessage]) -> list[BaseMessage]:
@@ -42,3 +53,27 @@ def repair_tool_call_pairs(messages: list[BaseMessage]) -> list[BaseMessage]:
 
     flush()
     return repaired
+
+
+def messages_for_model(messages: list[BaseMessage]) -> list[BaseMessage]:
+    result: list[BaseMessage] = []
+    images: list[dict[str, Any]] = []
+    for message in repair_tool_call_pairs(messages):
+        if not isinstance(message, ToolMessage) and images:
+            result.append(_image_message(images))
+            images = []
+        result.append(message)
+        if isinstance(message, ToolMessage) and isinstance(message.artifact, dict):
+            images.extend(message.artifact.get("images", []))
+    if images:
+        result.append(_image_message(images))
+    return result
+
+
+def _image_message(images: list[dict[str, Any]]) -> HumanMessage:
+    return HumanMessage(
+        content=[
+            {"type": "text", "text": "Images returned by the preceding tool calls:"},
+            *images,
+        ]
+    )

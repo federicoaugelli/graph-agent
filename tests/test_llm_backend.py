@@ -184,3 +184,10 @@ def test_default_model_reads_api_key_from_env(monkeypatch: pytest.MonkeyPatch) -
     assert backend.model.model_name == "fake-brain"
     assert backend.model.openai_api_base == "http://localhost:4000"
     assert backend.model.openai_api_key.get_secret_value() == "sk-test"
+
+
+def test_explicit_http_timeout_and_retry_budget() -> None:
+    backend = OpenAICompatBackend(ModelConfig(model="fake", timeout_seconds=32, max_retries=1))
+    assert backend.model.request_timeout == 32
+    assert backend.model.max_retries == 1
+    assert OpenAICompatBackend(ModelConfig(model="fake")).model.max_retries == 0

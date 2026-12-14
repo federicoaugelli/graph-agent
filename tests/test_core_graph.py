@@ -259,6 +259,10 @@ async def test_cap_lands_with_model_wrap_up_summary(app_config: AppConfig) -> No
     assert len(backend.calls) == 3
     wrap_up_call = backend.calls[-1]
     assert wrap_up_call[-1].content == WRAP_UP_INSTRUCTION
+    assert [m.tool_call_id for m in wrap_up_call if isinstance(m, ToolMessage)] == [
+        "call_0",
+        "call_1",
+    ]
 
 
 async def test_cap_falls_back_to_canned_notice_when_wrap_up_fails(

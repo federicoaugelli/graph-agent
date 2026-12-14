@@ -51,6 +51,9 @@ def _default_model(config: ModelConfig) -> ChatOpenAI:
         api_key=SecretStr(api_key),
         temperature=config.temperature,
         max_completion_tokens=config.max_tokens,
+        timeout=config.timeout_seconds,
+        stream_chunk_timeout=config.timeout_seconds,
+        max_retries=config.max_retries,
         stream_usage=True,
     )
 

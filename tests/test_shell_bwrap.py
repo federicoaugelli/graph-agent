@@ -223,3 +223,11 @@ async def test_timeout_with_registry_promotes_to_background(
     assert await handle.wait(5)
     assert handle.exit_code == 0
     assert handle.stdout.text() == "partial\n"
+
+
+def test_workspace_only_does_not_bind_the_host_root(tmp_path: Path) -> None:
+    argv = BwrapRunner(SandboxConfig(workspace_only=True))._build_argv("true", tmp_path)
+    assert not any(arg == "/" for arg in argv)
+    assert "/usr/bin" in argv and "/etc" not in argv and "/home" not in argv
+    assert "--share-net" not in argv
+    assert str(tmp_path) in argv

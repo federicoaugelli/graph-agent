@@ -8,12 +8,22 @@ models:
     api_key_env: LITELLM_API_KEY
     temperature: 0.2
     max_tokens: 4096
+    timeout_seconds: 65
+    max_retries: 0
   router:
     model: local-small
     api_base: http://localhost:4000
     api_key_env: LITELLM_API_KEY
     temperature: 0.0
     max_tokens: 256
+
+acp:
+  models: []
+  context_token_limit: 64000
+  compaction_threshold: 48000
+  compaction_keep_messages: 12
+  tool_schema_budget_chars: 12000
+  max_tool_output_chars: 6000
 
 agent:
   coding_instructions: >-

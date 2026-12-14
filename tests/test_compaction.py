@@ -47,6 +47,13 @@ async def test_disabled_when_limit_is_zero() -> None:
     assert backend.calls == []
 
 
+async def test_compaction_triggers_at_the_exact_threshold() -> None:
+    messages = humans("old", "new")
+    backend = ScriptedLLMBackend([[StreamChunk(delta_text="summary")]])
+    result = await compact(backend, messages, token_limit=estimate_context_tokens(messages), keep=1)
+    assert result is not None
+
+
 async def test_empty_summary_preserves_history() -> None:
     backend = ScriptedLLMBackend([[StreamChunk(delta_text="  ", finish_reason="stop")]])
 
@@ -229,3 +236,37 @@ async def test_compact_session_forces_compaction(app_config: AppConfig) -> None:
     assert count_after < count_before
 
     await service.shutdown()
+
+
+async def test_compact_restored_checkpoint_without_a_last_node(app_config: AppConfig) -> None:
+    app_config.agent.compaction_keep_messages = 2
+    backend = ScriptedLLMBackend([[StreamChunk(delta_text="summary")]])
+    service = AgentService(app_config)
+    await service.setup(backend)
+    try:
+        graph = await service._require_graph()
+        await graph.aupdate_state(
+            {"configurable": {"thread_id": "restored"}},
+            {"messages": humans("old", "recent", "last"), "approval_mode": "manual"},
+            as_node="__start__",
+        )
+        assert await service.compact_session("restored")
+        assert [m.text for m in await service.thread_messages("restored")] == [
+            SUMMARY_PREFIX + "summary",
+            "recent",
+            "last",
+        ]
+        assert await service.get_approval_mode("restored") == "manual"
+    finally:
+        await service.shutdown()
+
+
+async def test_pinned_context_survives_compaction_without_entering_summary() -> None:
+    from graph_agent.core.messages import context_message
+
+    backend = ScriptedLLMBackend([[StreamChunk(delta_text="summary")]])
+    pinned = context_message("test", "snapshot")
+    result = await compact(backend, [pinned, *humans("old", "new")], token_limit=1, keep=1)
+    assert result is not None
+    assert [m.text for m in result[1:]] == [SUMMARY_PREFIX + "summary", "snapshot", "new"]
+    assert [m.text for m in backend.calls[0][1:]] == ["old"]
